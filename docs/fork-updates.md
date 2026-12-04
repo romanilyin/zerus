@@ -24,6 +24,15 @@ workflow**, from `whitewh/main`, and pick `channel`:
 A dispatch from another branch builds and self-tests its zip but publishes
 nothing; that package carries neither a fork build number nor a feed.
 
+Agents dispatch it themselves when the owner asks for a build; they do not ask
+the owner to sign in to `gh`. Where `gh` has no sign-in of its own, it takes the
+GitHub credential git already stores, never printed or written down:
+
+```bash
+export GH_TOKEN=$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill | sed -n 's/^password=//p')
+gh workflow run "Fork Windows build" --repo WhiteWh/zerus --ref whitewh/main -f channel=numbered -f build=N
+```
+
 On a standard `windows-2025` runner a dispatch:
 
 1. runs the publication contract tests (`tests/test_fork_latest_publication.py`);
@@ -111,6 +120,21 @@ are comparable. `build-info.json` declares `artifact_executor` (binary and
 source SHA-256, desync revision) and the portable check verifies the shipped
 binary against it. A numbered release also publishes the same package as
 `hgs-executor-windows-x86_64.zip`. See `services/artifact-executor/README.md`.
+
+### Remote machine kit
+
+A numbered release also attaches `zerus-remote-kit-windows.zip`, packed from
+`packaging/windows/remote-kit` by `scripts/package-remote-kit.py`. It makes a
+second Windows PC a managed Zerus machine in three steps: `MAKE-PACKAGE.cmd`
+on the managing PC builds an installer with that PC's SSH public key, the
+current fork build and the Microsoft-signed OpenSSH MSI; `INSTALL.cmd` on the
+managed PC sets up the SSH server (once, as an administrator), Zerus, a local
+builder and executor over 127.0.0.1 and one `zerus-artifact:<platform>`
+profile per SDK it finds; `CONNECT.cmd` reads its report, pins the host key
+and adds the machine (`hgs machine set`, `hgs machine check`). The kit itself
+carries no keys or binaries; `tests/test_remote_kit.py` keeps it English and
+free of any particular computer. The release notes come from
+`packaging/windows/release-notes-fork.md`.
 
 ## Feed
 

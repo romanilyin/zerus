@@ -21,7 +21,7 @@ vi.mock("@tanstack/solid-virtual", () => ({
 import { SessionList } from "./SessionList";
 import { applyBatch } from "../../store/catalog";
 import { emptyBatch } from "../../types";
-import { now, setCompactRows, setNow, setPage, setStripMode } from "../../store/ui";
+import { detailTab, now, selectedKey, setCompactRows, setDetailTab, setNow, setPage, setSelectedKey, setStripMode } from "../../store/ui";
 
 const TURN_STARTED = 1_793_000_000;
 /** 9 min 57 s into both rows' turn: the third tick reaches 10 min. */

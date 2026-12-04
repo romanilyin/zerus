@@ -696,6 +696,7 @@ impl Git {
         let result = match turn {
             Some(turn) => crate::platform::run_bounded_in_turn(
                 &mut command,
+                std::process::Stdio::null(),
                 [8 * 1024 * 1024, 64 * 1024],
                 deadline,
                 &cancelled,

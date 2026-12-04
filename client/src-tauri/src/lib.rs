@@ -248,6 +248,8 @@ mod updates;
 mod voice;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod watchdog;
+#[cfg(target_os = "linux")]
+mod webview_recovery;
 #[cfg(feature = "live")]
 mod window_geometry;
 #[cfg(feature = "live")]
@@ -264,6 +266,8 @@ mod wsl_mapping;
 // Task 102: Qt's presets and raised notices, read once at the first start.
 mod private_store_notices;
 mod model_servers;
+mod app_presence;
+mod brokers;
 // G1: the Windows session host that stays for other computers.
 mod resident_host;
 // Task 258: Team Waiting notices while the window is closed.
@@ -823,6 +827,12 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
         Some(claimed) => (Some(claimed.listening), Some(claimed.activations)),
         None => (None, None),
     };
+    // Only the elected desktop instance resumes sends without a selection.
+    // A second preview using the same data directory must not join the pump.
+    #[cfg(all(feature = "live", any(target_os = "linux", target_os = "macos", windows)))]
+    let owns_outboxes = listening.is_some();
+    #[cfg(all(feature = "live", not(any(target_os = "linux", target_os = "macos", windows))))]
+    let owns_outboxes = false;
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         // Opened from Rust only (the composer's `composer_pick` and New
@@ -979,6 +989,10 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 app.manage(wsl_mapping::WslDialogs::new(dir.join("wsl-path-mappings.json"), replay));
                 // Task 67: the Model servers tab and Settings > Model servers.
                 app.manage(model_servers::ModelServers::new(replay));
+                // Build brokers: the brokers' own page, run while Zerus runs.
+                app.manage(brokers::Brokers::new(replay));
+                // Owner, 2026-12-01: the app is open again (Quit closed it).
+                app_presence::open();
                 // Task 8: a stream's team heads reach the computer's poller.
                 let heads_app = app.handle().clone();
                 app.state::<commands::AppState>().pump().on_team_heads(std::sync::Arc::new(move |computer, heads| {
@@ -1254,6 +1268,47 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                         },
                     ));
                 }
+                let actions = app.state::<actions::Actions>().inner().clone();
+                composers.set_outbox_dispatch(std::sync::Arc::new(move |target, action, id, admission| {
+                    tauri::async_runtime::block_on(actions::dispatch_outbox_as(
+                        &actions, target, action, id, admission,
+                    ))
+                }));
+                composers.set_outbox_status(std::sync::Arc::new(actions::check_outbox_receipt));
+                #[cfg(target_os = "linux")]
+                if desktop_service::mode() {
+                    let (checking, sending) = (app.handle().clone(), app.handle().clone());
+                    composers.set_verified_send(composer::handed::VerifiedRoute {
+                        current: std::sync::Arc::new(move |scope| {
+                            checking.state::<commands::AppState>().desktop_service()
+                                .is_some_and(|service| service.verified_send_source(scope))
+                        }),
+                        send: std::sync::Arc::new(move |target, session, checkpoint, stdin| {
+                            let bound = zerus_client_core::Target {
+                                computer: String::new(),
+                                name: session.to_owned(),
+                                run_id: checkpoint.run_id.clone(),
+                                conversation_id: checkpoint.conversation_id.clone(),
+                            };
+                            // Claim the ordinary Send lane for the physical
+                            // lifetime of the original native child.
+                            let action = zerus_client_core::Action::Send {
+                                text: String::new(), attachments: Vec::new(),
+                                agent_id: None, expected_compaction_id: None,
+                            };
+                            let hold = match sending.state::<actions::Actions>().begin_named(
+                                actions::Lane::key(&bound, &action), &action,
+                                zerus_client_core::source!("Send message"),
+                            ) {
+                                Ok(hold) => std::sync::Arc::new(hold),
+                                Err(detail) => return zerus_client_core::Outcome::Failed { detail },
+                            };
+                            desktop_service::termination_outcome::verified_send(
+                                sending.state::<commands::AppState>().desktop_service(),
+                                &target.source, session, &target.session_id, checkpoint, stdin, hold)
+                        }),
+                    });
+                }
                 // Sends the desktop service takes (deferred_send) on Linux and
                 // macOS in desktop-service mode; every other Send stays direct.
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1349,7 +1404,7 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 }
                 // The composer's session part once a second (the cache chip)
                 // and the inspect fallback; it sleeps while no composer is open.
-                composers.start_ticker();
+                composers.start_ticker(allowed && owns_outboxes);
                 app.manage(processes_hub(app.handle(), allowed));
                 // Activity attachments share the composers' cache: one root,
                 // one set of pins and one prune lane, which keeps Retry's files.
@@ -1785,6 +1840,8 @@ pub(crate) fn exit_work(app: &AppHandle) {
     });
     creations::flush_on_exit(app);
     actions::flush_on_exit(app);
+    // Owner, 2026-12-01: Quit closes the whole app; sessions keep running.
+    app_presence::quit();
 }
 
 /// The composers close before the store's last flush: an attach read under
@@ -1914,6 +1971,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         renderer::renderer_frame,
         renderer::renderer_diagnostics,
         window_theme::window_theme,
+        commands::codex_receipt_page,
         content_search::content_search,
         content_search::cancel_content_search,
         claude_app::claude_app_sessions,
@@ -2031,6 +2089,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         teams::team_role_models,
         teams::iron_rules,
         teams::project_memory,
+        teams::session_workflow,
         teams::host_access,
         wsl_mapping::wsl_mapping_open,
         wsl_mapping::wsl_mapping_preview,
@@ -2040,6 +2099,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         wsl_mapping::wsl_file_open_original,
         wsl_mapping::wsl_dialog_close,
         model_servers::model_servers_list,
+        brokers::brokers_available,
+        brokers::brokers_page,
         model_servers::model_server_status,
         model_servers::model_server_up,
         model_servers::model_server_up_result,
@@ -2065,6 +2126,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         task_details::task_details,
         task_details::task_reference,
         task_details::task_page,
+        task_details::task_classify_review,
+            task_details::task_quick_review,
         task_details::task_attachment_read,
         task_details::task_assign,
         task_details::task_board_action,
@@ -2105,6 +2168,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         clipboard::copy_verbatim,
         clipboard::paste_text,
         clipboard::clipboard_files,
+        clipboard::clipboard_image,
         file_reference::file_reference_check,
         file_reference::file_reference_pick,
         file_reference::file_reference_remote_support,
@@ -2235,6 +2299,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         composer::composer_remove,
         composer::composer_undo_remove,
         composer::composer_allow_retry,
+        composer::composer_dismiss_compaction_notice,
         composer::composer_refresh,
         composer::composer_clear_control,
         composer::composer_tab,
@@ -2288,6 +2353,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         composer::saved::draft_recover,
         composer::saved::draft_restore,
         composer::send::send_message,
+        composer::outbox::composer_remove_waiting,
+        composer::outbox::composer_check_delivery,
         composer::queue::queue_send_now,
         composer::queue::send_push,
         composer::send::send_answer,
@@ -2388,6 +2455,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         clipboard::copy_verbatim,
         clipboard::paste_text,
         clipboard::clipboard_files,
+        clipboard::clipboard_image,
         file_reference::file_reference_check,
         file_reference::file_reference_pick,
         file_reference::file_reference_remote_support,
@@ -2437,6 +2505,10 @@ pub(crate) fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
 /// macOS before the webview is built, Linux through its public settings API.
 pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     use tauri::Manager;
+    #[cfg(target_os = "linux")]
+    if app.try_state::<webview_recovery::Recovery>().is_none() {
+        app.manage(webview_recovery::Recovery::default());
+    }
     let generation = window_theme::register(app);
     // ZERUS_CLIENT_QUERY opens a given state (`select=<session name>`) for
     // headless screenshots and scripted measurements, as the mockup's URL
@@ -2503,6 +2575,8 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             format!("WebView2 window creation: {error}"),
         ))
     })?;
+    #[cfg(target_os = "linux")]
+    webview_recovery::attach(&window)?;
     #[cfg(feature = "live")]
     if let Some(store) = app.try_state::<settings::Store>() {
         window_geometry::attach(&window, store.0.clone());

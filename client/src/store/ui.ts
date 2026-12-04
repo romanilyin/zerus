@@ -21,7 +21,7 @@ export type MenuEntry =
   | { separator: true }
   | { heading: string };
 
-export type Page = "dashboard" | "sessions" | "projects" | "machines" | "accounts" | "settings" | "waiting" | "newteam" | "catalog" | "designer" | "modelservers";
+export type Page = "dashboard" | "sessions" | "projects" | "machines" | "accounts" | "settings" | "waiting" | "newteam" | "catalog" | "designer" | "modelservers" | "brokers";
 export type StateFilter = "all" | "attention" | "active" | "paused" | "archived";
 /** The Zerus mark's motion; the owner chose the two-turn spin-up (2026-10-27). */
 export type LogoMotion = "spin";
@@ -55,7 +55,7 @@ export const accountFilterSet = createMemo(() => new Set(accountFilter()));
 export const [folderFilter, setFolderFilter] = createSignal<FolderScope>();
 export const [multi, setMulti] = createStore<Record<string, boolean>>({});
 export const [peek, setPeek] = createSignal(false);
-export type DetailTab = "activity" | "terminal" | "native" | "processes" | "taskview" | "team" | "newteam";
+export type DetailTab = "activity" | "terminal" | "native" | "processes" | "taskview" | "team" | "newteam" | "workflow";
 export const [detailTab, setDetailTab] = createSignal<DetailTab>("activity");
 const [latestRequests, setLatestRequests] = createSignal(0);
 /**

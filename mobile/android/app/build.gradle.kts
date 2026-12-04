@@ -52,7 +52,7 @@ val forkVersionCode = if(forkBuild) {
 // The task replica: zerus-replica through UniFFI (crates/replica-ffi), built with the
 // pinned CI toolchain. The host library gives the Kotlin bindings and is what the JVM
 // unit tests load; cargo-ndk builds the library of each packaged ABI.
-val rustToolchain = "1.99.1"
+val rustToolchain = "1.100.1"
 val replicaCrate = rootProject.file("../../crates/replica-ffi")
 val replicaSources = listOf(
     replicaCrate,

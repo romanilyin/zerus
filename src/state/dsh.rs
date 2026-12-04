@@ -19,9 +19,13 @@ use std::{
 
 #[cfg(unix)]
 pub(in crate::state) mod host_identity;
+#[cfg(target_os = "linux")]
+mod pid_namespace;
 #[cfg(unix)]
 mod shell_identity;
 pub(crate) mod witness;
+mod outbox;
+pub(super) use outbox::{send_when_idle, status as outbox_status, valid_message_id as outbox_message_id};
 mod answer;
 pub(in crate::state) mod dispatch_lock;
 pub(in crate::state) mod retirement;
@@ -38,7 +42,7 @@ pub(crate) use host_identity::recorded::reads as recorded_host_reads;
 pub(crate) use host_identity::recorded::named_in as named_host_folder;
 /// The shared check (zerus-ppd26.15): Agent Teams' caller proof calls it too.
 #[cfg(unix)]
-pub(crate) use host_identity::recorded::{hosted_ancestor, Host, Refusal, ANCESTRY_STEPS};
+pub(crate) use host_identity::recorded::{hosted_ancestor, Refusal, ANCESTRY_STEPS};
 #[cfg(unix)]
 pub(crate) use host_identity::recorded::{for_home as recorded_hosts_for_home, Named as NamedHost};
 
@@ -57,9 +61,41 @@ pub(crate) enum HostCheck {
     Under,
     /// A native DeepSeek host is above the caller without its native record.
     Unregistered,
+    /// The native ancestry probe could not establish the caller's scope.
+    UnverifiedAncestry(String),
+    /// PID 1 bounds the verified local prefix. The caller above it is unknown.
+    NamespaceBoundary(PidNamespace),
     /// The ancestry or a record could not be verified: refused like `Under`,
     /// with the sentence that names the path and how to clear it.
     Unverified(String),
+}
+
+/// The kernel PID namespace object, read through procfs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PidNamespace(u64, u64);
+
+impl PidNamespace {
+    pub(super) fn contains(self, _pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            pid_namespace::process(_pid) == Some(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+}
+
+pub(crate) const NAMESPACE_REFUSAL: &str = "This command runs inside a separate process namespace (for example an agent's sandbox), so a DeepSeek agent host outside it cannot be seen; hgs commands that need the caller proof must run outside that sandbox, or with the agent's private process namespace turned off.";
+
+pub(crate) fn claims_deepseek() -> bool {
+    session_graph::hosted_agent_call()
+        || std::env::var_os("HGS_DSH_CALL_TOKEN").is_some()
+        || std::env::var("HGS_SESSION").is_ok_and(|name| {
+            matches!(
+                provider_binding::Provider::named(&name),
+                Some(provider_binding::Provider::DeepSeek)
+            )
+        })
 }
 
 /// The check for this process. DeepSeek hosts never run on Windows, so no
@@ -67,15 +103,7 @@ pub(crate) enum HostCheck {
 pub(crate) fn host_check() -> HostCheck {
     #[cfg(unix)]
     {
-        if !matches!(host_identity::unregistered::ancestor(), Ok(false)) {
-            return HostCheck::Unregistered;
-        }
-        let found: std::result::Result<Option<Host>, Refusal> = hosted_ancestor();
-        match found {
-            Ok(None) => HostCheck::Outside,
-            Ok(Some(_)) => HostCheck::Under,
-            Err(refusal) => HostCheck::Unverified(refusal.sentence()),
-        }
+        host_identity::unregistered::check()
     }
     #[cfg(not(unix))]
     {
@@ -84,6 +112,16 @@ pub(crate) fn host_check() -> HostCheck {
 }
 
 impl HostCheck {
+    /// The refusal that applies before any hosted caller proof or input routing.
+    pub(crate) fn ancestry_refusal(&self) -> Option<&str> {
+        match self {
+            Self::Unregistered => Some(UNREGISTERED_HOST),
+            Self::UnverifiedAncestry(reason) => Some(reason),
+            Self::NamespaceBoundary(_) => Some(NAMESPACE_REFUSAL),
+            _ => None,
+        }
+    }
+
     /// The sentence that refuses the command, or `None` outside every
     /// recorded host.
     pub(crate) fn sentence(self) -> Option<String> {
@@ -94,7 +132,10 @@ impl HostCheck {
             #[cfg(not(unix))]
             HostCheck::Under => None,
             HostCheck::Unregistered => Some(UNREGISTERED_HOST.to_owned()),
-            HostCheck::Unverified(sentence) => Some(sentence),
+            HostCheck::NamespaceBoundary(_) => Some(NAMESPACE_REFUSAL.into()),
+            HostCheck::UnverifiedAncestry(sentence) | HostCheck::Unverified(sentence) => {
+                Some(sentence)
+            }
         }
     }
 }
@@ -1020,7 +1061,7 @@ fn lifecycle_state(answer: &Value) -> Result<bool> {
 /// The process serving a connected host socket, as the kernel recorded it,
 /// and only when it runs as this user.
 #[cfg(target_os = "linux")]
-fn host_peer(stream: &UnixStream) -> Option<u32> {
+pub(super) fn host_peer(stream: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
     let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
@@ -1041,7 +1082,7 @@ fn host_peer(stream: &UnixStream) -> Option<u32> {
     .then_some(credentials.pid as u32)
 }
 #[cfg(target_os = "macos")]
-fn host_peer(stream: &UnixStream) -> Option<u32> {
+pub(super) fn host_peer(stream: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
     // SAFETY: a connected Unix socket and two writable identifiers.
@@ -1088,6 +1129,9 @@ const HOST_UNAVAILABLE: &str = "DeepSeek host is unavailable; resume the session
 /// end handler, so a request cut short never runs: a definite refusal
 /// (zerus-1wchz, pinned by `the_bridge_runs_only_a_newline_terminated_request`).
 const INCOMPLETE: &str = "The DeepSeek host never received a complete request";
+const PREPARE_FILES_RPC: &str = "prepare-files";
+const FILE_PREPARATION_UNCONFIRMED: &str =
+    "DeepSeek did not confirm attachment preparation. No message was sent.";
 #[cfg(unix)]
 fn connect(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path)
@@ -1383,7 +1427,7 @@ fn rpc_within(record: &Value, method: &str, params: Value, read_timeout: Duratio
     {
         let request = json!({"method":method,"params":params}).to_string();
         let response = exchange(&endpoint(&host_dir(record)), &request, read_timeout)?;
-        parse_response(&response)
+        parse_method_response(method, &response)
     }
 }
 #[cfg(unix)]
@@ -1407,17 +1451,47 @@ fn exchange_socket(
         writeln!(socket, "{}", json!({"method":method,"params":params}))
     })()
     .map_err(|e| format!("{INCOMPLETE}: {e}"))?;
+    // Losing the reply to an upload does not lose the reply to a prompt.
+    // This call cannot offer a message, and runs before the pending receipt.
+    let unreadable_reply = |detail: String| {
+        if method == PREPARE_FILES_RPC {
+            FILE_PREPARATION_UNCONFIRMED.to_owned()
+        } else {
+            detail
+        }
+    };
     let mut response = String::new();
     BufReader::new(socket.take(32 * 1024 * 1024))
         .read_line(&mut response)
-        .map_err(|e| format!("Native request delivery uncertain: {e}"))?;
-    parse_response(&response)
+        .map_err(|e| unreadable_reply(format!("Native request delivery uncertain: {e}")))?;
+    parse_method_response(method, &response)
 }
 fn parse_response(response: &str) -> Result<Value> {
+    parse_method_response("", response)
+}
+/// WhiteWh fork: one reply line of `method`, read over a socket or the Windows
+/// named pipe alike.
+fn parse_method_response(method: &str, response: &str) -> Result<Value> {
+    let unreadable_reply = |detail: String| {
+        if method == PREPARE_FILES_RPC {
+            FILE_PREPARATION_UNCONFIRMED.to_owned()
+        } else {
+            detail
+        }
+    };
     let response: Value = serde_json::from_str(response)
-        .map_err(|e| format!("Invalid native response; delivery uncertain: {e}"))?;
+        .map_err(|e| unreadable_reply(format!("Invalid native response; delivery uncertain: {e}")))?;
     if response["ok"] != true {
-        return Err(string(&response, "error").into());
+        let reason = string(&response, "error");
+        if method == PREPARE_FILES_RPC {
+            // An upload service's own uncertainty must not look like a lost
+            // message acknowledgement to older composers reading stderr.
+            if reason.is_empty() || reason.to_ascii_lowercase().contains("delivery uncertain") {
+                return Err(FILE_PREPARATION_UNCONFIRMED.into());
+            }
+            return Err(format!("DeepSeek attachment preparation failed. No message was sent. {reason}"));
+        }
+        return Err(reason.into());
     }
     Ok(response["value"].clone())
 }
@@ -1548,6 +1622,40 @@ fn wait_for_host(record: &Value, deadline: Instant, still: &mut dyn FnMut() -> R
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("DeepSeek host is still starting; retry opening the session".into())
+}
+
+/// WhiteWh fork: starts the session's host only when none is running (its
+/// endpoint refuses the connection); a running host, answering or not, is
+/// left as it is.
+fn start_absent_host(name: &str) -> Result<()> {
+    let record = binding(name)?;
+    match rpc_within(&record, "ping", json!({}), Duration::from_secs(5)) {
+        Err(error) if error == HOST_UNAVAILABLE => ensure_host(&record).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// WhiteWh fork: `hgs inspect` of a session whose host is not running, from
+/// its binding alone, as the listing shows it: stopped, without history.
+/// Forget, Archive, Terminate and Rename start the host (`start_absent_host`).
+fn hostless_view(record: &Value) -> Value {
+    let mut view = snapshot_with(record, &Value::Null, &mut |_, _| Err(HOST_UNAVAILABLE.into()));
+    waits::decorate(std::slice::from_mut(&mut view));
+    session_state::decorate(std::slice::from_mut(&mut view));
+    view["cursor"] = json!(0);
+    view["events"] = json!([]);
+    view["replace_events"] = json!(true);
+    view["history_truncated"] = json!(false);
+    view["history_unavailable"] = json!(HOST_UNAVAILABLE);
+    view["terminal_supported"] = json!(false);
+    view["terminal_reason"] = json!(backend::DEEPSEEK_TERMINAL.text());
+    view["fork_supported"] = json!(false);
+    view["fork_reason"] = json!(HOST_UNAVAILABLE);
+    // Resume starts the host as a launch does; the others through
+    // `start_absent_host`.
+    view["allowed_actions"] = json!(["resume", "forget", "archive", "terminate", "rename"]);
+    view["action_reasons"] = json!({"fork": HOST_UNAVAILABLE});
+    view
 }
 
 fn ensure_host(record: &Value) -> Result<bool> {
@@ -3112,8 +3220,16 @@ fn native_events(records: &Value) -> Vec<Value> {
         if typ == "AgentMessage" {
             last_answer = Some(events.len());
         }
-        events.push(json!({"type":typ,"agent_id":"","seq":e["seq"].as_i64().unwrap_or(0)+1,"at":e["time"].as_f64().unwrap_or(0.0)/1000.0,
-            "detail":detail,"tool":tool,"source":"dsh_native","message_id":data["message"]["id"]}));
+        let mut event = json!({"type":typ,"agent_id":"","seq":e["seq"].as_i64().unwrap_or(0)+1,"at":e["time"].as_f64().unwrap_or(0.0)/1000.0,
+            "detail":detail,"tool":tool,"source":"dsh_native","message_id":data["message"]["id"]});
+        if kind == "user/message" && data["source"]["kind"] == "user"
+            && session_id::canonical(string(&data["source"], "rpcId"))
+            && outbox_message_id(string(data, "id"))
+        {
+            event["dsh_request_id"] = data["source"]["rpcId"].clone();
+            event["dsh_message_id"] = data["id"].clone();
+        }
+        events.push(event);
     }
     events
 }
@@ -3390,25 +3506,32 @@ fn schedule_item(entry: &Value) -> Value {
 
 /// Official DeepSeek Schedule tasks of one exact session: list them, or with
 /// `--json` delete, edit (native compare-and-set) or read delivery history.
-fn schedules(name: &str, record: &Value, args: &[String]) -> Result<Value> {
-    if record["permissions_pending"] == true && args.iter().any(|arg| arg == "--json") {
-        return Err("Resume this DeepSeek session to finish permission setup before managing its schedules".into());
-    }
+fn schedules(record: &Value, args: &[String]) -> Result<Value> {
+    let request = if args.iter().any(|arg| arg == "--json") {
+        if record["permissions_pending"] == true {
+            return Err("Resume this DeepSeek session to finish permission setup before managing its schedules".into());
+        }
+        let request = checked_request(record)?;
+        if !["delete", "update", "history"].contains(&string(&request, "action")) {
+            return Err("Choose delete, update or history".into());
+        }
+        Some(request)
+    } else {
+        None
+    };
     let ping = rpc(record, "ping", json!({}))?;
     if !supports(&ping, "schedules") { return Err(OLDER_ADAPTER.into()); }
-    let identity = json!({"name":name,"run_id":record["run_id"],"conversation_id":record["conversation_id"]});
+    let identity = json!({"name":record["name"],"run_id":record["run_id"],"conversation_id":record["conversation_id"]});
     let unavailable = "Native Schedule is not enabled for this DeepSeek profile; enable Automation tasks in Native UI Plugins";
-    if !args.iter().any(|arg| arg == "--json") {
+    let Some(request) = request else {
         let listed = rpc(record, "schedules", json!({"sessionId":record["conversation_id"],"action":"list"}))?;
         if listed["available"] != true { return Err(unavailable.into()); }
         let mut output = identity;
         output["generation"] = listed["generation"].clone();
         output["items"] = json!(listed["items"].as_array().into_iter().flatten().map(schedule_item).collect::<Vec<_>>());
         return Ok(output);
-    }
-    let request = checked_request(record)?;
+    };
     let action = string(&request, "action");
-    if !["delete", "update", "history"].contains(&action) { return Err("Choose delete, update or history".into()); }
     if request["expected_generation"] != ping["generation"] { return Err("DeepSeek host changed; refresh schedules".into()); }
     let mut params = json!({"sessionId":record["conversation_id"],"action":action,"generation":ping["generation"],"id":request["id"]});
     for (from, to) in [("expected", "expected"), ("title", "title"), ("prompt", "prompt"), ("change", "change"), ("limit", "limit"), ("before", "before")] {
@@ -3603,6 +3726,10 @@ fn inspect_record(name: &str, record: &Value, agent_id: Option<&str>, include_pr
     let mut events = native_events(&inspected["page"]["records"]);
     let process_snapshot=if include_processes { processes::dsh_snapshot(&record,&inspected) } else { Value::Null };
     for event in &mut events {
+        if agent_id.is_none() && event["dsh_request_id"].is_string() {
+            event["conversation_id"] = record["conversation_id"].clone();
+            event["run_id"] = record["run_id"].clone();
+        }
         let source=inspected["page"]["records"].as_array().into_iter().flatten().map(|v|&v["event"]).find(|e|e["seq"]==event["seq"]);
         if let Some(source)=source {
             let call=source["data"].get("callId").or_else(||source["data"]["message"].get("toolCallId"));
@@ -3633,6 +3760,17 @@ fn inspect_record(name: &str, record: &Value, agent_id: Option<&str>, include_pr
     result["history_truncated"] = inspected["page"]["hasMore"].clone();
     result["host_generation"] = inspected["generation"].clone();
     let ping=rpc("ping",json!({})).unwrap_or(Value::Null);
+    if agent_id.is_none() && ping["outboxSend"] == true && ping["generation"] == inspected["generation"]
+        && !string(&ping, "generation").is_empty()
+    {
+        result["guarded_idle_send"] = json!(true);
+        result["dsh_outbox_supported"] = json!(true);
+        result["dsh_outbox_ready"] = json!(inspected["outboxReady"] == true);
+        if ping["outboxQueueSend"] == true {
+            result["dsh_busy_outbox_supported"] = json!(true);
+            result["dsh_busy_outbox_ready"] = json!(inspected["outboxQueueReady"] == true);
+        }
+    }
     result["terminal_supported"]=json!(false);
     result["terminal_reason"]=json!(backend::DEEPSEEK_TERMINAL.text());
     let restoring = retirement::pending(&record);
@@ -3880,27 +4018,31 @@ fn interrupt_refusal(error: String) -> String {
     }
 }
 
-/// The native content of a message request: its text, interleaved with its
-/// image attachments and their references, in order.
+/// Text, inline images and files in composer order. Native file receipts are
+/// prepared separately for the exact destination before offering the prompt.
 fn message_content(request: &Value) -> Result<Vec<Value>> {
     let text = string(request, "text");
     if text.len() > 65536 {
         return Err("Message exceeds 64 KiB".into());
     }
-    let files = request["attachments"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let files = match &request["attachments"] {
+        Value::Null => &[][..],
+        Value::Array(files) if files.len() <= 8 => files,
+        Value::Array(_) => return Err("At most 8 attachments are allowed".into()),
+        _ => return Err("Invalid attachments".into()),
+    };
+    if files.iter().any(|file| {
+        !file["name"].as_str().is_some_and(|name| name.len() <= 1024)
+            || !file["mime"].as_str().is_some_and(|mime| !mime.is_empty() && mime.len() <= 255)
+            || !(file["reference"].is_null() || file["reference"].is_string())
+    }) {
+        return Err("Invalid DeepSeek attachment metadata".into());
+    }
     let references = files
         .iter()
         .map(|f| string(f, "reference"))
         .collect::<Vec<_>>();
     attachments::validate_references(&references)?;
-    for file in &files {
-        if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&string(file, "mime")) {
-            return Err("This DeepSeek composer supports image attachments; use the native UI for other files".into());
-        }
-    }
     let mut content = Vec::new();
     for part in attachments::ordered_parts(text, &references) {
         match part {
@@ -3914,7 +4056,11 @@ fn message_content(request: &Value) -> Result<Vec<Value>> {
                 if !references[index].is_empty() && !text.contains(references[index]) {
                     content.push(json!({"type":"text","text":references[index]}));
                 }
-                content.push(json!({"type":"image","mediaType":file["mime"],"data":file["data_base64"],"name":file["name"]}));
+                if ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&string(file, "mime")) {
+                    content.push(json!({"type":"image","mediaType":file["mime"],"data":file["data_base64"],"name":file["name"]}));
+                } else {
+                    content.push(json!({"type":"file","data":file["data_base64"],"name":file["name"]}));
+                }
             }
         }
     }
@@ -3922,6 +4068,41 @@ fn message_content(request: &Value) -> Result<Vec<Value>> {
         return Err("Message is empty".into());
     }
     Ok(content)
+}
+
+fn has_file_parts(content: &[Value]) -> bool {
+    content.iter().any(|part| part["type"] == "file")
+}
+
+fn prepare_files(
+    record: &Value,
+    capabilities: &Value,
+    content: &mut [Value],
+    prepare: impl FnOnce(Value) -> Result<Value>,
+) -> Result<Option<Value>> {
+    let parts: Vec<_> = content.iter_mut().filter(|part| part["type"] == "file").collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let generation = &capabilities["generation"];
+    if capabilities["fileAttachments"]["root"] != true || string(capabilities, "generation").is_empty() {
+        return Err("This DeepSeek host does not support file attachments through Zerus".into());
+    }
+    let files: Vec<_> = parts.iter().map(|part| json!({"data":part["data"],"name":part["name"]})).collect();
+    let answer = prepare(json!({"sessionId":record["conversation_id"],"generation":generation,"files":files}))?;
+    let receipts = answer["receipts"].as_array().filter(|receipts| receipts.len() == parts.len())
+        .ok_or("DeepSeek file preparation did not confirm every attachment")?;
+    if answer["generation"] != *generation || answer["sessionId"] != record["conversation_id"]
+        || receipts.iter().enumerate().any(|(index, receipt)| {
+            !receipt.as_str().is_some_and(session_id::canonical) || receipts[..index].contains(receipt)
+        })
+    {
+        return Err("DeepSeek file preparation did not match this conversation".into());
+    }
+    for (part, receipt) in parts.into_iter().zip(receipts) {
+        *part = json!({"type":"file","receiptId":receipt});
+    }
+    Ok(Some(generation.clone()))
 }
 fn checked_request(record: &Value) -> Result<Value> {
     let mut bytes = Vec::new();
@@ -3941,14 +4122,21 @@ fn checked_request(record: &Value) -> Result<Value> {
     }
     Ok(request)
 }
-/// Lifecycle remains confined to a supported resident host. Never start,
-/// dispose, reload or replace a host to implement a mobile scoped action.
+/// Lifecycle remains confined to a supported resident host. Never dispose,
+/// reload or replace a host to implement a mobile scoped action. WhiteWh
+/// fork, owner 2026-12-04: a host that is not running at all is started for
+/// Forget, Archive, Terminate and Rename, as opening the native UI or setting
+/// a session aside starts it; otherwise a stopped session whose host is down
+/// could never be forgotten.
 pub(super) fn session_action(
     name: &str,
     action: &str,
     new_name: Option<&str>,
     scope: &session_action::Scope,
 ) -> Result<()> {
+    if matches!(action, "forget" | "archive" | "terminate" | "rename") {
+        start_absent_host(name)?;
+    }
     if matches!(action, "archive" | "terminate") {
         return retirement::dispatch(action, &[name.to_owned()], Some(scope)).map(|_| ());
     }
@@ -4248,7 +4436,14 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
     match command {
         "inspect" => {
             let (agent, include_processes, current_read) = inspect_options(args)?;
-            println!("{}", inspect_with_processes(name, agent, include_processes, current_read)?);
+            let view = match inspect_with_processes(name, agent, include_processes, current_read) {
+                // WhiteWh fork: a session whose host is not running is
+                // described from its binding, as `hgs ls` lists it, so a
+                // client can still check it before Forget.
+                Err(error) if error == HOST_UNAVAILABLE && agent.is_none() => hostless_view(&record),
+                view => view?,
+            };
+            println!("{view}");
         }
         "compact-context" => {
             let request = checked_request(&record)?;
@@ -4273,53 +4468,6 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
             if command == "send" {
                 let agent_id = string(&request, "agent_id");
                 let text = string(&request, "text");
-                if text.len() > 65536 {
-                    return Err("Message exceeds 64 KiB".into());
-                }
-                let files = request["attachments"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let references = files
-                    .iter()
-                    .map(|f| string(f, "reference"))
-                    .collect::<Vec<_>>();
-                attachments::validate_references(&references)?;
-                let image = |file: &Value| {
-                    ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&string(file, "mime"))
-                };
-                // WhiteWh fork: other files go through the host's own upload
-                // service, as its native composer sends them; an older bridge
-                // takes images only.
-                if !files.iter().all(image)
-                    && rpc(&record, "ping", json!({}))?["fileAttachments"] != true
-                {
-                    return Err("This DeepSeek composer supports image attachments; use the native UI for other files".into());
-                }
-                let mut content = Vec::new();
-                for part in attachments::ordered_parts(text, &references) {
-                    match part {
-                        attachments::MessagePart::Text(value) => {
-                            if !value.trim().is_empty() {
-                                content.push(json!({"type":"text","text":value}));
-                            }
-                        }
-                        attachments::MessagePart::Attachment(index) => {
-                            let file = &files[index];
-                            if !references[index].is_empty() && !text.contains(references[index]) {
-                                content.push(json!({"type":"text","text":references[index]}));
-                            }
-                            if image(file) {
-                                content.push(json!({"type":"image","mediaType":file["mime"],"data":file["data_base64"],"name":file["name"]}));
-                            } else {
-                                content.push(json!({"type":"file","data":file["data_base64"],"name":file["name"]}));
-                            }
-                        }
-                    }
-                }
-                if content.is_empty() {
-                    return Err("Message is empty".into());
-                }
                 let receipt_path = root()
                     .join("dsh/receipts")
                     .join(format!("{}.json", string(&request, "request_id")));
@@ -4345,7 +4493,11 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
                     }
                     return Err("Delivery uncertain: this message may already be in DeepSeek. Check Activity before sending it again".into());
                 }
+                let mut content = message_content(&request)?;
                 if !agent_id.is_empty() {
+                    if has_file_parts(&content) {
+                        return Err("DeepSeek child conversations support image attachments only".into());
+                    }
                     let child = inspect(name, Some(agent_id))?;
                     if child["send_supported"] != true {
                         return Err("This child cannot accept messages; it must be continuable with a live parent".into());
@@ -4364,8 +4516,15 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
                         "Sign in to DeepSeek in the native UI before sending a message".into(),
                     );
                 }
+                let staged = attachments::prepare_native(&request)?;
+                let file_generation = prepare_files(&record, &readiness, &mut content, |params| {
+                    rpc(&record, PREPARE_FILES_RPC, params)
+                })?;
+                // The Teams actor checked idle for this lead. Queue at the
+                // native turn boundary if a new turn started since that read.
+                let mode = if request["only_when_idle"] == true { "queue" } else { "steer" };
                 receipt["digest"] = json!(digest);
-                receipt["attachments"] = attachments::stage_native(&request)?;
+                receipt["attachments"] = staged.keep();
                 receipt["text"] = json!(text);
                 receipt["submitted_text"] = json!(text);
                 receipt["submitted_at"] = json!(now());
@@ -4378,11 +4537,11 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
                 }
                 receipt_index::persist(&receipt_path, &receipt)?;
                 if agent_id.is_empty() {
-                    rpc(
-                        &record,
-                        "send",
-                        json!({"sessionId":record["conversation_id"],"requestId":request["request_id"],"content":content,"mode":"steer","expectedCompactionId":request["expected_compaction_id"]}),
-                    )?;
+                    let mut params = json!({"sessionId":record["conversation_id"],"requestId":request["request_id"],"content":content,"mode":mode,"expectedCompactionId":request["expected_compaction_id"]});
+                    if let Some(generation) = file_generation {
+                        params["generation"] = generation;
+                    }
+                    rpc(&record, "send", params)?;
                 } else {
                     rpc(
                         &record,
@@ -4477,7 +4636,7 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
             usage_samples::forget(name);
         }
         "exists" => return Ok(0),
-        "schedules" => println!("{}", schedules(name, &record, &args[1..])?),
+        "schedules" => println!("{}", schedules(&record, &args[1..])?),
         // RogueDOD (2026-11-12): the way to free a DeepSeek session's name.
         "archive" => {
             return Err(format!(
@@ -6553,3 +6712,39 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod host_exchange_tests;
+
+/// WhiteWh fork: a stopped session whose host is not running is still
+/// described, so a client can check it before Forget.
+#[cfg(test)]
+mod hostless_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_without_a_running_host_is_described_as_stopped() {
+        let _guard = crate::state::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::env::var("HGS_STATE_DIR").ok();
+        std::env::set_var("HGS_STATE_DIR", dir.path());
+        let record = json!({"backend":"dsh","name":"dsh/project/a","agent":"dsh",
+            "agent_home":dir.path().join("native-home"),"cwd":dir.path(),
+            "conversation_id":"session-hostless","run_id":"run-hostless","created":1.0,"paused":false});
+        // What the inspection's own read and `start_absent_host` see without a host.
+        let ping = rpc_within(&record, "ping", json!({}), Duration::from_secs(5));
+        let view = hostless_view(&record);
+        match old {
+            Some(old) => std::env::set_var("HGS_STATE_DIR", old),
+            None => std::env::remove_var("HGS_STATE_DIR"),
+        }
+        assert_eq!(ping.unwrap_err(), HOST_UNAVAILABLE, "no host is running for the fixture");
+        assert_eq!(view["name"], "dsh/project/a");
+        assert_eq!(view["run_id"], "run-hostless");
+        assert_eq!(view["conversation_id"], "session-hostless");
+        assert_eq!(view["state"], "stopped", "{view}");
+        assert_eq!(view["runtime_state"], "stopped", "{view}");
+        assert_eq!(view["events"], json!([]));
+        assert_eq!(view["history_unavailable"], HOST_UNAVAILABLE);
+        for action in ["forget", "archive", "terminate", "rename", "resume"] {
+            assert!(view["allowed_actions"].as_array().unwrap().iter().any(|a| a == action), "{action}");
+        }
+    }
+}

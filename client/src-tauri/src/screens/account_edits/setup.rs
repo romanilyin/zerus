@@ -185,19 +185,16 @@ impl Screens {
                 .iter()
                 .find(|e| e.computer == host.computer)
                 .ok_or(account_actions::CHANGED)?;
-            let mut providers: Vec<String> = ["codex", "claude", "kimi", "qwen", "dsh", "opencode"]
+            let providers: Vec<String> = ["codex", "claude", "kimi", "qwen", "dsh", "opencode"]
                 .into_iter()
                 .filter(|p| accounts::launchable(entry, p))
                 .map(str::to_owned)
                 .collect();
-            // The fork's local Claude-on-Ollama account; hgs adds it with --provider claude.
-            if accounts::launchable(entry, "claude") {
-                providers.push("ollama".into());
-            }
             let saved: Vec<_> = catalog["removed_profiles"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|row| row["provider"] != "agy" && row["id"] != "native-agy")
                 .take(256)
                 .collect();
             shown.push(SetupHost {
@@ -229,6 +226,7 @@ impl Screens {
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(|r| r["provider"] != "agy" && r["id"] != "native-agy")
                     .filter_map(|r| r["id"].as_str().map(str::to_owned))
                     .take(256)
                     .collect(),

@@ -118,6 +118,40 @@ fn parked_with(record: &Value, alive: fn(&Value) -> bool) -> Option<String> {
     Some(string(&entry, "parkedJobId").to_owned()).filter(|job| !job.is_empty())
 }
 
+/// The window and job at the native Clear input boundary. Keep the PID birth
+/// through the registry read so a reused PID cannot inherit an issued Clear.
+pub(super) fn clear_window(record: &Value) -> Option<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if record["agent"] != "claude" {
+            return None;
+        }
+        let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
+        let birth = crate::platform::process_identity(pid)?.birth;
+        let job = parked_with(record, hook_caller::native_alive)?;
+        if birth.is_empty()
+            || crate::platform::process_identity(pid)?.birth != birth
+            || !hook_caller::native_alive(record)
+        {
+            return None;
+        }
+        Some(json!({"pid": pid, "birth": birth, "job": job}))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = record;
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn job_conversation(record: &Value, pid: u32, job: &str, sid: &str) -> bool {
+    !job.is_empty()
+        && registry_for(record, pid).is_some_and(|entry| {
+            entry["kind"] == "bg" && entry["jobId"] == job && entry["sessionId"] == sid
+        })
+}
+
 /// Read-only correlation for a hook already bound to this window's run.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn caller_job(record: &Value, alive: fn(&Value) -> bool) -> Option<u32> {
@@ -142,6 +176,19 @@ pub(super) fn holds_job_with(record: &Value, pid: u32, alive: fn(&Value) -> bool
 /// process runs under, while the job is on that session's conversation. A
 /// command such a job runs proves its session this way, as a hook's event does.
 pub(super) fn background_session() -> Option<Value> {
+    let (sid, job) = calling_background_job()?;
+    background_holder(records().ok()?, &sid, &job)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn background_session_metadata() -> Result<Option<Value>> {
+    let Some((sid, job)) = calling_background_job() else {
+        return Ok(None);
+    };
+    Ok(background_holder(session_index::metadata_records_unrepaired()?, &sid, &job))
+}
+
+fn calling_background_job() -> Option<(String, String)> {
     let sid = nonempty_env("CLAUDE_CODE_SESSION_ID")?;
     let claude: u32 = nonempty_env("CLAUDE_PID")?.parse().ok()?;
     if !runs_under(claude) {
@@ -155,11 +202,15 @@ pub(super) fn background_session() -> Option<Value> {
         .filter(|entry| entry["kind"] == "bg")
         .map(|entry| string(&entry, "jobId").to_owned())
         .filter(|job| !job.is_empty())?;
-    let mut holding = records().ok()?.into_iter().filter(|record| {
+    Some((sid, job))
+}
+
+fn background_holder(records: Vec<Value>, sid: &str, job: &str) -> Option<Value> {
+    let mut holding = records.into_iter().filter(|record| {
         string(record, "agent") == "claude"
             && record["state"] != "archived"
             && string(record, "conversation_id") == sid
-            && parked(record).as_deref() == Some(job.as_str())
+            && parked(record).as_deref() == Some(job)
     });
     match (holding.next(), holding.next()) {
         (Some(record), None) => Some(record),

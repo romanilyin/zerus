@@ -2,6 +2,12 @@ use super::*;
 use fs2::FileExt;
 const WAL_LIMIT: u64 = 64 << 20;
 const WAL_QUOTA: &str = "Display WAL quota reached; background checkpoint required";
+#[cfg(target_os = "linux")]
+const CHANGE_ITEMS: usize = 32_768;
+#[cfg(target_os = "linux")]
+const CHANGE_BYTES: usize = 16 << 20;
+#[cfg(target_os = "linux")]
+const CHANGE_GC_ROWS: usize = 128;
 fn wal_budget(dir: &Directory) -> anyhow::Result<()> {
     if let Some(file) = checked(dir.read_private_optional("index.sqlite3-wal"))? {
         anyhow::ensure!(file.metadata()?.len() <= WAL_LIMIT, WAL_QUOTA);
@@ -10,12 +16,39 @@ fn wal_budget(dir: &Directory) -> anyhow::Result<()> {
 }
 fn index_file(dir: &Directory) -> anyhow::Result<File> {
     checked(dir.read_private_optional("index.sqlite3"))?.ok_or_else(|| {
-        anyhow::anyhow!("The session listing index is still being built. Try again shortly.")
+        PublicationPending("The session listing index is still being built. Try again shortly.").into()
     })
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Index {
+    Shared,
+    Certified,
+}
+
+impl Index {
+    const CERTIFIED: &str = "certified";
+
+    pub fn directory(self, directory: Directory) -> anyhow::Result<Directory> {
+        match self {
+            Self::Shared => Ok(directory),
+            Self::Certified => {
+                match std::fs::symlink_metadata(directory.path.join(Self::CERTIFIED)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+                        PublicationPending("The session listing index is still being built. Try again shortly.").into(),
+                    ),
+                    Err(error) => Err(error.into()),
+                    Ok(_) => checked(directory.child(Self::CERTIFIED)),
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Store {
     pub db: Connection,
     pub root: Directory,
+    pub index: Index,
     selected: PathBuf,
     dir: Directory,
     file: File,
@@ -30,13 +63,39 @@ impl std::fmt::Display for PublisherBusy {
     }
 }
 impl std::error::Error for PublisherBusy {}
+#[cfg(target_os = "linux")]
+fn migrate_changes(db: &mut Connection) -> anyhow::Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE source_change_state(id INTEGER PRIMARY KEY CHECK(id=1),floor INTEGER NOT NULL,items INTEGER NOT NULL,bytes INTEGER NOT NULL);
+         CREATE TABLE source_changes(revision INTEGER NOT NULL,source TEXT NOT NULL,seed TEXT,stamp TEXT,tombstone INTEGER NOT NULL CHECK(tombstone IN(0,1)),bytes INTEGER NOT NULL,PRIMARY KEY(revision,source));
+         CREATE TRIGGER source_change_insert AFTER INSERT ON source_changes BEGIN
+           UPDATE source_change_state SET items=items+1,bytes=bytes+new.bytes WHERE id=1;
+         END;
+         CREATE TRIGGER source_change_delete AFTER DELETE ON source_changes BEGIN
+           UPDATE source_change_state SET items=items-1,bytes=bytes-old.bytes WHERE id=1;
+         END;
+         ALTER TABLE generations ADD COLUMN epoch TEXT;
+         UPDATE generations SET epoch=(SELECT epoch FROM meta WHERE id=1);",
+    )?;
+    tx.execute(
+        "INSERT INTO source_change_state SELECT 1,revision,0,0 FROM meta WHERE id=1",
+        [],
+    )?;
+    tx.execute("PRAGMA user_version=4", [])?;
+    tx.commit()?;
+    Ok(())
+}
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_for(path, false)
+        Self::open_index(path, Index::Shared)
     }
-    fn open_for(path: &Path, checkpoint: bool) -> anyhow::Result<Self> {
+    pub fn open_index(path: &Path, index: Index) -> anyhow::Result<Self> {
+        Self::open_for(path, index, false)
+    }
+    fn open_for(path: &Path, index: Index, checkpoint: bool) -> anyhow::Result<Self> {
         let root = checked(Directory::open(&crate::platform::canonical(path)?))?;
-        let dir = checked(root.ensure_child("listing-metadata"))?;
+        let dir = checked(root.ensure_listing_metadata_child("listing-metadata"))?;
         anyhow::ensure!(
             !dir.path.join("disabled").try_exists()?,
             "Display index is disabled"
@@ -49,6 +108,12 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         }
+        // Canonical publications from every supported binary still reserve
+        // the shared index under this same gate.
+        let dir = match index {
+            Index::Shared => dir,
+            Index::Certified => checked(dir.ensure_child(Index::CERTIFIED))?,
+        };
         if !checkpoint {
             wal_budget(&dir)?;
         }
@@ -63,7 +128,8 @@ impl Store {
                 (checked(dir.write_new_file("index.sqlite3", &[]))?, true)
             }
         };
-        let db = Connection::open_with_flags(
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut db = Connection::open_with_flags(
             dir.path.join("index.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -72,7 +138,7 @@ impl Store {
         db.busy_timeout(Duration::ZERO)?;
         if new {
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA max_page_count=131072;")?;
-            db.execute_batch("PRAGMA user_version=3; PRAGMA journal_mode=WAL;
+            db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; PRAGMA user_version=3;
               CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,root TEXT NOT NULL,epoch TEXT NOT NULL,writes INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,generation INTEGER NOT NULL DEFAULT 0,serial INTEGER NOT NULL DEFAULT 0,ready INTEGER NOT NULL DEFAULT 0);
               CREATE TABLE sources(source TEXT PRIMARY KEY,seed TEXT,stamp TEXT,revision INTEGER NOT NULL,tombstone INTEGER NOT NULL CHECK(tombstone IN(0,1)),issue TEXT);
               CREATE TABLE intents(id TEXT PRIMARY KEY,source TEXT NOT NULL,seed TEXT,created REAL NOT NULL);
@@ -95,6 +161,7 @@ impl Store {
                     uuid::Uuid::new_v4().to_string()
                 ],
             )?;
+            db.execute_batch("COMMIT")?;
         }
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(version != 0, "Incomplete display cache schema");
@@ -102,7 +169,7 @@ impl Store {
             !matches!(version, 1 | 2),
             "Display reader schema requires background rebuild"
         );
-        anyhow::ensure!(version == 3, "Unknown display cache version");
+        anyhow::ensure!(matches!(version, 3 | 4), "Unknown display cache version");
         let identity: String =
             db.query_row("SELECT root FROM meta WHERE id=1 AND version=1", [], |r| {
                 r.get(0)
@@ -111,39 +178,55 @@ impl Store {
             identity == serde_json::to_string(&checked(root.object())?)?,
             "Display root/store identity changed"
         );
+        #[cfg(target_os = "linux")]
+        if version == 3 {
+            migrate_changes(&mut db)?;
+        }
         if !new {
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA max_page_count=131072;")?;
         }
         let store = Self {
             db,
             root,
+            index,
             selected: path.to_path_buf(),
             dir,
             file,
             _gate: Some(gate),
         };
         store.verify()?;
+        #[cfg(target_os = "linux")]
+        Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
         Ok(store)
     }
 
     /// A pinned reader never takes the advisory writer gate or initializes
     /// schema. WAL readers cannot force ordinary publishers to lose coverage.
     pub(super) fn read(path: &Path) -> anyhow::Result<Self> {
-        Self::read_with_busy_timeout(path, Duration::ZERO)
+        Self::read_index(path, Index::Shared)
     }
 
-    pub(super) fn read_listing(path: &Path) -> anyhow::Result<Self> {
+    pub(super) fn read_index(path: &Path, index: Index) -> anyhow::Result<Self> {
+        Self::read_with_busy_timeout(path, index, Duration::ZERO)
+    }
+
+    pub(super) fn read_listing(path: &Path, index: Index) -> anyhow::Result<Self> {
         // SQLite can briefly hold an exclusive lock during WAL recovery.
         // Give the foreground admission read time to obtain its snapshot.
-        Self::read_with_busy_timeout(path, Duration::from_millis(100))
+        Self::read_with_busy_timeout(path, index, Duration::from_millis(100))
     }
 
-    fn read_with_busy_timeout(path: &Path, timeout: Duration) -> anyhow::Result<Self> {
+    fn read_with_busy_timeout(path: &Path, index: Index, timeout: Duration) -> anyhow::Result<Self> {
         anyhow::ensure!(enabled(path), "Display index is disabled");
         let root = checked(Directory::open(&crate::platform::canonical(path)?))?;
-        let dir = checked(root.child("listing-metadata"))?;
+        let dir = index.directory(checked(root.child("listing-metadata"))?)?;
         wal_budget(&dir)?;
         let file = index_file(&dir)?;
+        // Leave the empty database to its creator. A SQLite reader can hold
+        // a lock which prevents that writer from first switching to WAL.
+        if file.metadata()?.len() == 0 {
+            return Err(PublicationPending("The session listing index is still being built. Try again shortly.").into());
+        }
         let db = Connection::open_with_flags(
             dir.path.join("index.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -153,7 +236,10 @@ impl Store {
         db.busy_timeout(timeout)?;
         db.execute_batch("BEGIN DEFERRED")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(version == 3, "Display snapshot requires metadata repair");
+        if version == 0 {
+            return Err(PublicationPending("Listing metadata is still rebuilding").into());
+        }
+        anyhow::ensure!(matches!(version, 3 | 4), "Display snapshot requires metadata repair");
         let identity: String =
             db.query_row("SELECT root FROM meta WHERE id=1 AND version=1", [], |r| {
                 r.get(0)
@@ -165,6 +251,7 @@ impl Store {
         let store = Self {
             db,
             root,
+            index,
             selected: path.to_path_buf(),
             dir,
             file,
@@ -183,14 +270,75 @@ impl Store {
         }
         checked(self.dir.verify())?;
         let current = index_file(&self.dir)?;
-        let held = crate::platform::FileIdentity::of(&self.file)?;
         let at = crate::platform::FileIdentity::of(&current)?;
         anyhow::ensure!(
-            (held.device, held.inode) == (at.device, at.inode),
+            self.object()? == (at.device, at.inode),
             "Display index namespace changed"
         );
         Ok(())
     }
+    pub fn object(&self) -> anyhow::Result<(u64, u64)> {
+        let held = crate::platform::FileIdentity::of(&self.file)?;
+        Ok((held.device, held.inode))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_change(
+        db: &Connection,
+        key: &Key,
+        seed: Option<&str>,
+        stamp: Option<&str>,
+        tombstone: bool,
+    ) -> anyhow::Result<()> {
+        key.validate()?;
+        anyhow::ensure!(
+            seed.is_none_or(|seed| seed.len() <= model::SEED_BYTES)
+                && stamp.is_none_or(|stamp| stamp.len() <= 1024),
+            "Invalid display revision row"
+        );
+        let revision: i64 = db.query_row("SELECT revision FROM meta WHERE id=1", [], |row| row.get(0))?;
+        let seed = seed.filter(|_| !tombstone);
+        let bytes = key.0.len() + seed.map_or(0, str::len) + stamp.map_or(0, str::len) + 64;
+        db.execute(
+            "INSERT INTO source_changes(revision,source,seed,stamp,tombstone,bytes) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![revision, key.0, seed, stamp, tombstone, bytes as i64],
+        )?;
+        Self::trim_changes(db, CHANGE_ITEMS, CHANGE_BYTES)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn trim_changes(db: &Connection, max_items: usize, max_bytes: usize) -> anyhow::Result<()> {
+        let (items, bytes): (i64, i64) = db.query_row(
+            "SELECT items,bytes FROM source_change_state WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if items <= max_items as i64 && bytes <= max_bytes as i64 {
+            return Ok(());
+        }
+        let rows = db
+            .prepare("SELECT revision,bytes FROM source_changes ORDER BY revision,source LIMIT ?1")?
+            .query_map([CHANGE_GC_ROWS], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (mut items, mut bytes) = (items, bytes);
+        for (revision, row_bytes) in rows {
+            if items <= max_items as i64 && bytes <= max_bytes as i64 {
+                break;
+            }
+            db.execute(
+                "UPDATE source_change_state SET floor=max(floor,?1) WHERE id=1",
+                [revision],
+            )?;
+            db.execute("DELETE FROM source_changes WHERE revision=?1", [revision])?;
+            items -= 1;
+            bytes -= row_bytes;
+        }
+        anyhow::ensure!(
+            items <= max_items as i64 && bytes <= max_bytes as i64,
+            "Display revision retention exceeds its bound; repair is required"
+        );
+        Ok(())
+    }
+
     pub fn reserve(&mut self, key: &Key, seed: Option<&str>) -> anyhow::Result<String> {
         self.verify()?;
         key.validate()?;
@@ -221,6 +369,21 @@ impl Store {
         tx.execute("UPDATE meta SET revision=revision+1 WHERE id=1", [])?;
         tx.execute("INSERT INTO sources(source,seed,stamp,revision,tombstone,issue) VALUES(?1,?2,?3,(SELECT revision FROM meta WHERE id=1),?4,NULL)
           ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",params![source,seed,stamp,i64::from(stamp.is_none())])?;
+        #[cfg(target_os = "linux")]
+        {
+            let shadow = seed
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .is_some_and(|seed| seed["record"]["rename_shadow"] == true);
+            Self::record_change(
+                &tx,
+                &Key(source.clone()),
+                seed.as_deref(),
+                stamp,
+                stamp.is_none() || shadow,
+            )?;
+        }
         tx.execute("DELETE FROM intents WHERE id=?1", [id])?;
         tx.commit()?;
         self.verify()
@@ -289,16 +452,16 @@ fn stamp(id: &crate::platform::FileIdentity, m: &std::fs::Metadata) -> anyhow::R
 impl Store {
     /// Recover only this component's disposable cache, never canonical files.
     /// One retained cache set bounds quarantine storage across repeated faults.
-    pub fn recover(path: &Path, error: &anyhow::Error) -> anyhow::Result<bool> {
+    pub fn recover(path: &Path, index: Index, error: &anyhow::Error) -> anyhow::Result<bool> {
         if error.to_string() == WAL_QUOTA {
             // Only the background owner may checkpoint. A pinned reader makes
             // this nonblocking attempt report busy; canonical writers do not wait.
-            let store = match Self::open_for(path, true) {
+            let store = match Self::open_for(path, index, true) {
                 Ok(store) => store,
                 Err(error)
                     if error.to_string() == "Display reader schema requires background rebuild" =>
                 {
-                    return Self::recover(path, &error);
+                    return Self::recover(path, index, &error);
                 }
                 Err(error) => return Err(error),
             };
@@ -341,6 +504,7 @@ impl Store {
         );
         let gate = checked(dir.open_private_lock("writer.lock"))?;
         gate.try_lock_exclusive()?;
+        let dir = index.directory(dir)?;
         if checked(dir.read_private_optional("index.sqlite3"))?.is_some() {
             if let Ok(db) = Connection::open_with_flags(
                 dir.path.join("index.sqlite3"),
@@ -349,7 +513,7 @@ impl Store {
                 if let Ok(version) = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 {
                     anyhow::ensure!(
-                        matches!(version, 0..=3),
+                        matches!(version, 0..=4),
                         "Unknown display cache version; rebuild refused"
                     );
                 }

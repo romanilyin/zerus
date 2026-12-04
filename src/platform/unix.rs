@@ -29,6 +29,9 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod helper_group;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod codex_image;
+
 pub fn prepare_environment() {
     let home = env::var("HOME").unwrap_or_default();
     env::set_var(
@@ -1385,7 +1388,7 @@ pub fn run_bounded_stdin(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     helper_group::admit().map_err(RunError::Spawn)?;
     let turn = spawn_turn_before(deadline, cancelled).map_err(|_| RunError::Stopped)?;
-    run_bounded_with_stdin_in_turn(command, input, limits, deadline, cancelled, turn)
+    run_bounded_in_turn(command, input, limits, deadline, cancelled, turn)
 }
 /// A failed turn reservation proves no child started. Callers may wait
 /// before taking their own write admission; no store lock is held here.
@@ -1418,16 +1421,6 @@ pub(crate) fn spawn_turn_before(
 /// after obtaining that turn and retains its own admission until this returns.
 pub(crate) fn run_bounded_in_turn(
     command: &mut Command,
-    limits: [usize; 2],
-    deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
-    turn: zerus_client_core::unix_spawn::Turn,
-) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
-    run_bounded_with_stdin_in_turn(command, Stdio::null(), limits, deadline, cancelled, turn)
-}
-
-fn run_bounded_with_stdin_in_turn(
-    command: &mut Command,
     input: Stdio,
     limits: [usize; 2],
     deadline: Instant,
@@ -1449,10 +1442,32 @@ fn run_bounded_with_stdin_in_turn(
         }
         command.spawn().map_err(RunError::Spawn)?
     };
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut group = helper_group::Group::new(&mut child);
+    collect_bounded(
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        &mut group,
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        &mut child,
+        stdout,
+        stderr,
+        limits,
+        deadline,
+        cancelled,
+    )
+}
+
+fn collect_bounded(
+    #[cfg(any(target_os = "linux", target_os = "macos"))] group: &mut helper_group::Group<'_>,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))] child: &mut Child,
+    mut stdout: impl Read + AsRawFd,
+    mut stderr: impl Read + AsRawFd,
+    limits: [usize; 2],
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
     for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
         // Both pipes must be drained while the child runs, including large outputs.
         unsafe {
@@ -2674,8 +2689,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let turn = spawn_turn_before(deadline, &|| false).unwrap();
         let (status, out, err) = run_bounded_in_turn(
-            &mut Command::new("cat"), [16, 16], deadline, &|| false, turn,
-        ).unwrap();
+            &mut Command::new("cat"),
+            Stdio::null(),
+            [16, 16],
+            deadline,
+            &|| false,
+            turn,
+        )
+        .unwrap();
         assert!(status.success());
         assert!(out.is_empty());
         assert!(err.is_empty());

@@ -214,6 +214,14 @@ struct CatchUp {
 #[cfg(test)]
 thread_local! {
     static FAIL_CATCHUP_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COUNT_ONLY_SLICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn slice_live(deadline: Instant) -> bool {
+    #[cfg(test)]
+    if COUNT_ONLY_SLICE.with(std::cell::Cell::get) {
+        return true;
+    }
+    Instant::now() < deadline
 }
 /// One source's outcome: stamp and completeness, the walk's bookkeeping
 /// errors, a witness error this complete walk may clear, and the time.
@@ -385,7 +393,7 @@ impl Migration {
         let deadline = Instant::now() + SLICE;
         let mut examined = 0;
         let mut light = 0;
-        while examined < BATCH && Instant::now() < deadline {
+        while examined < BATCH && slice_live(deadline) {
             if self.walk.is_none() {
                 let Some(source) = self.sources.get(self.next_source).copied() else {
                     if self.background {
@@ -527,7 +535,7 @@ impl Migration {
                             true
                         } else {
                             examined += 1;
-                            match read_original(&path) {
+                            match read_indexable_original(&path, walk.source) {
                                 Ok(value) => {
                                     if self.catalog.remember(walk.source, &path, &value).is_err() {
                                         self.catalog.error(walk.source, filename, "corrupt")?;
@@ -633,7 +641,7 @@ impl Migration {
                             if self.incremental {
                                 examined += 1;
                             }
-                            let loaded = read_original(&entry.path());
+                            let loaded = read_indexable_original(&entry.path(), walk.source);
                             match loaded {
                                 Ok(value) => {
                                     if self
@@ -711,7 +719,7 @@ impl Migration {
                 if self.incremental {
                     examined += 1;
                 }
-                match read_original(&path) {
+                match read_indexable_original(&path, walk.source) {
                     Ok(value) => {
                         if self.catalog.remember(walk.source, &path, &value).is_err() {
                             self.catalog.error(walk.source, &filename, "corrupt")?;
@@ -781,8 +789,17 @@ impl Migration {
 /// stays the long-running owner; this only keeps a synchronous indexer from
 /// waiting on worker scheduling, one short budget at a time.
 pub(super) fn advance(state: &Path, budget: Duration) -> Result<bool> {
+    advance_with(state, budget, cfg!(windows), request)
+}
+
+fn advance_with(
+    state: &Path,
+    budget: Duration,
+    handoff_discovery: bool,
+    wake_worker: impl FnOnce(&Path),
+) -> Result<bool> {
     let deadline = Instant::now() + budget;
-    let Some(_guard) = try_guard(&state.join("receipt-index-worker.lock"))? else {
+    let Some(guard) = try_guard(&state.join("receipt-index-worker.lock"))? else {
         return Ok(false);
     };
     if priority(state, true)?.is_none() {
@@ -792,20 +809,34 @@ pub(super) fn advance(state: &Path, budget: Duration) -> Result<bool> {
         Err(error) if error == FOREGROUND => return Ok(false),
         result => result?,
     };
-    loop {
-        let done = {
+    // Reopening ReadDir starts at the beginning. Where an original's stamp
+    // cannot justify prefix reuse, let one worker keep the real iterator.
+    // An already verified row-count cursor can still resume inline.
+    let reopened_discovery = migration
+        .walk
+        .as_ref()
+        .is_some_and(|walk| walk.entries.is_some());
+    let complete = if handoff_discovery && reopened_discovery {
+        false
+    } else {
+        loop {
             let Some(_publication) = priority(state, true)? else {
-                return Ok(false);
+                break false;
             };
-            migration.step()?
-        };
-        if done {
-            return Ok(true);
+            if migration.step()? {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
         }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
+    };
+    if handoff_discovery && !complete {
+        drop(migration);
+        drop(guard);
+        wake_worker(state);
     }
+    Ok(complete)
 }
 
 pub(super) fn worker(state: &Path) -> Result<i32> {

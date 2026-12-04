@@ -17,7 +17,7 @@ import { Icon } from "../lib/icons";
 import { ActivityView, columnStyle } from "./Activity";
 import { KeepWarmChip } from "./KeepWarmChip";
 import { ShowInListButton } from "./ShowInList";
-import { AgentBadge, MachineBadge, StatusBadge, captionText, headerState, statusOf, folderOf } from "./SessionCard";
+import { AgentBadge, MachineBadge, StatusBadge, captionText, headerState, openCodeAvailabilityCaption, statusOf, folderOf } from "./SessionCard";
 import { detailTab, page, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
 import { fallbackTab } from "./fallbackTab";
 import { activity, subagentActivity } from "../../store/session";
@@ -26,12 +26,16 @@ import { archiveActivity } from "../../store/archiveActivity";
 import { catalog, computerOffline } from "../../store/catalog";
 import { copyIdentity, detailsFor, followedFor } from "../../store/actions";
 import { headerClearSlot, sessionIdentity } from "./actions-ui";
-import { actionEntries, copyEntries, freshActionEntry } from "./ActionDialogs";
+import { actionEntries, copyEntries, freshActionEntry, switchEntry } from "./ActionDialogs";
 import { snapshotOf } from "./actions-ui";
 import { markEntry } from "./mark-entries";
 import { followViewedReplies } from "./viewed-reply";
 import { Composer } from "./Composer";
 import { QueuePanel } from "./QueuePanel";
+import { WorkflowChatPanel, useWorkflowWatch } from "./workflow/ChatPanel";
+import { workflowShow } from "../../store/workflowStatus";
+import { workflowTabDot } from "./workflow/tab-dot";
+import { PendingZerusSubmission } from "./PendingZerusSubmission";
 import { HeldInputBar, HeldMessage, TerminalDraftBar } from "./HeldMessage";
 import { onCommand } from "../../store/shortcuts";
 import { stepArea, stepTab } from "../../store/navigation";
@@ -60,6 +64,7 @@ const LeadTitleBadge = lazyView(() => import("../teams/TeamTab"), (m) => m.LeadT
 const NewTeamPage = lazyView(() => import("../teams/NewTeamPage"), (m) => m.NewTeamPage);
 const WaitingBanner = lazyView(() => import("../teams/Waiting"), (m) => m.WaitingBanner);
 // Opened on demand, outside the entry chunk and preloaded on idle (zerus-ycycu).
+const WorkflowTab = lazyView(() => import("./WorkflowTab"), (m) => m.WorkflowTab);
 const ProcessesTab = lazyView(() => import("./Processes"), (m) => m.ProcessesTab);
 const TerminalTab = lazyView(() => import("./Terminal"), (m) => m.TerminalTab);
 
@@ -74,7 +79,7 @@ let reportedRemovedDetail = false;
 function headerCaption(): string {
   const s = selected();
   if (!s) return "";
-  return statusOf(s) === "offline" ? tr("Offline") : captionText(s.caption);
+  return statusOf(s) === "offline" ? tr("Offline") : openCodeAvailabilityCaption(s) ?? captionText(s.caption);
 }
 
 function EmptyDetail() {
@@ -115,7 +120,7 @@ function Header() {
   const act = createMemo(() => actionEntries(s(), details()));
   const copies = createMemo(() => copyEntries(s(), details()));
   const mark = createMemo(() => markEntry(s()));
-  const slot = () => headerClearSlot(!subagentOpen(), s().state);
+  const slot = () => headerClearSlot(!subagentOpen() && s().cmd !== "agy", s().state);
   const fresh = createMemo(() => freshActionEntry(s(), true));
   // Clear session goes through the composer's clear_context (Qt's clearContext): its dialog shows the identity it sends back.
   const clear = () => composer.view()?.clear;
@@ -129,6 +134,7 @@ function Header() {
     { separator: true },
     act().rename,
     act().fork,
+    switchEntry(s()),
     { separator: true },
     copies().command,
     copies().name,
@@ -141,6 +147,7 @@ function Header() {
     { separator: true },
     ...(slot() === "fresh" && fresh() ? [fresh()!] : slot() === "clear" ? [clearEntry()] : []),
     ...(act().archive ? [act().archive!] : []),
+    ...(act().stopSaved ? [act().stopSaved!] : []),
     act().end,
   ];
   return (
@@ -189,7 +196,7 @@ const TABS: readonly Tab[] = [{ id: "activity", label: "Activity" }, { id: "term
 /** Task #331: the strip renders these fixed ids, never a fresh tab object, so
  * a status poll, a team read or an unread change cannot remount a button and
  * restart the active tab's underline animation. */
-export const TAB_ORDER = ["activity", "terminal", "native", "processes", "taskview", "team", "newteam"] as const;
+export const TAB_ORDER = ["activity", "terminal", "native", "processes", "taskview", "team", "workflow", "newteam"] as const;
 
 /** The selected child's bounded page, an archive's recorded page, or the live parent follow. */
 export const activitySourceFor = (key: string): ActivitySource => (subagentOpen() ? subagentActivity : activityReadOnly(key) ? archiveActivity : activity);
@@ -215,17 +222,26 @@ createRoot(() => {
   // The inputs of terminal_status as one string: a row change that leaves them alone calls nothing.
   const inputs = createMemo(() => {
     const s = selected();
-    if (!s) return undefined;
+    if (!s || s.cmd === "agy") return undefined;
     const followed = followedFor(s.key);
     const details = detailsFor(s, !computerOffline(s.computer), followed);
     return JSON.stringify([s.key, s.name, s.runId, s.terminalConversationId ?? s.conversationId, s.cmd, s.state, s.terminalSupported, s.terminalReported, s.terminalAttachSupported,
       s.terminalAttachReported, !computerOffline(s.computer), followed.value ?? details ?? null]);
   });
-  // Another selection: input stops reaching the previous session before anything is awaited.
-  createEffect(on(() => selected()?.key, () => { terminal.leaveSession(); }, { defer: true }));
+  // A new row or known OpenCode binding withdraws old input before status I/O.
+  createEffect(on(() => {
+    const s = selected();
+    return JSON.stringify(s?.cmd === "opencode"
+      ? [s.key, s.runId, s.terminalConversationId ?? s.conversationId] : [s?.key]);
+  }, () => { terminal.leaveSession(); }, { defer: true }));
+  let terminalStatusRequest = 0;
   createEffect(on(inputs, (input) => {
+    const request = ++terminalStatusRequest;
     const s = selected();
     if (!input || !s) { setTerminalTexts(undefined); void terminal.setTarget(undefined, undefined); return; }
+    const target = { computer: s.computer, name: s.name, run_id: s.runId ?? "",
+      conversation_id: s.terminalConversationId ?? s.conversationId, machine: s.machine };
+    const provider = s.cmd === "opencode" ? "opencode" : undefined;
     const followed = followedFor(s.key);
     void bridge.terminalStatus({
       facts: { cmd: s.cmd, terminal_supported: s.terminalSupported, terminal_reported: s.terminalReported, terminal_attach_supported: s.terminalAttachSupported,
@@ -233,9 +249,9 @@ createRoot(() => {
       details: followed.value ?? detailsFor(s, !computerOffline(s.computer), followed) ?? {},
       state: s.state, online: !computerOffline(s.computer), restored_pending: false, name: s.name, machine: s.machine,
     }).then((status) => {
-      if (selected()?.key !== s.key) return;
+      if (request !== terminalStatusRequest || inputs() !== input) return;
       setTerminalTexts(status);
-      void terminal.setTarget({ computer: s.computer, name: s.name, run_id: s.runId ?? "", conversation_id: s.terminalConversationId ?? s.conversationId, machine: s.machine }, status);
+      void terminal.setTarget(target, status, provider);
     });
   }));
   // Leaving the Sessions page disconnects, and coming back does not connect (SessionsWindow.cpp:1637, QStackedWidget::currentChanged).
@@ -247,7 +263,7 @@ export const tabs = () => {
   const count = processes.view()?.count ?? 0;
   const all = [
     { id: "activity" as const, label: tr("Activity"), show: true },
-    { id: "terminal" as const, label: tr("Terminal"), show: !!terminalTexts()?.supported && !subagentOpen() },
+    { id: "terminal" as const, label: tr("Terminal"), show: selected()?.cmd !== "agy" && !!terminalTexts()?.supported && !subagentOpen() },
     { id: "native" as const, label: tr("Native UI"), show: selected()?.agent === "deepseek" && !subagentOpen() },
     processesTab(flag("processes/enabled"), count),
     { id: "taskview" as const, label: tr("Task View"), show: detailTab() === "taskview" && !!selectedTask() },
@@ -257,6 +273,8 @@ export const tabs = () => {
     // Task #326 (N2): Qt also offers "+ New team" on a session that has no team.
     // WhiteWh fork (owner, 2026-11-18): a peer's session starts a team on that computer too.
     { id: "newteam" as const, label: tr("+ New team"), show: !selectedTeam() && !subagentOpen() && !!selected() && selected()?.state !== "archived" },
+    // Session Workflow (plan 2026-11-28): this computer's chats; hgs keeps the journal where the session lives.
+    { id: "workflow" as const, label: tr("Session Workflow"), show: !subagentOpen() && !!selected() && selected()?.computer === "" && selected()?.state !== "archived" },
   ];
   const s = selected();
   return s ? detailTabs(s.key, all) : all;
@@ -335,6 +353,8 @@ createRoot(() => createEffect(() => {
 
 export function SessionDetail() {
   followProjectTasks();
+  // Session Workflow: the selected chat's attachment and run for its chat panel and tab.
+  useWorkflowWatch(selected);
   // WhiteWh fork: the selected session's computer, which a New team form is made on.
   const selectedComputer = createMemo(() => selected()?.computer ?? "");
   // Owner, 2026-11-09: Start planning / Create team give the session its team
@@ -427,7 +447,8 @@ export function SessionDetail() {
                           <p class="qcard-body">{tr("Sign in to DeepSeek to start using this session. Complete sign-in in the official DeepSeek UI, then return here.")}</p>
                           <div class="qcard-actions"><button class="btn small" onClick={() => nativeRoute(selected())()}>{tr("Sign in to DeepSeek…")}</button></div>
                         </div></div></Show>
-                        <HeldMessage /><QueuePanel /><LeadProposals /><QuestionSlot /><HeldInputBar /><TerminalDraftBar />
+                        <HeldMessage /><PendingZerusSubmission /><QueuePanel /><LeadProposals /><QuestionSlot /><HeldInputBar /><TerminalDraftBar />
+                        <WorkflowChatPanel session={selected()} />
                       </Show>
                       <div class="cmp-col"><Composer /></div>
                     </div>
@@ -439,6 +460,7 @@ export function SessionDetail() {
                   {/* WhiteWh fork: the form belongs to one computer; another computer's session opens a new one. */}
                   <Match when={detailTab() === "team" && selectedTeam()?.status === "draft" && selectedTeam()}>{(team) => <For each={[selectedComputer()]}>{(computer) => <LazyBoundary><NewTeamPage embedded computer={computer} draft={team().id} /></LazyBoundary>}</For>}</Match>
                   <Match when={detailTab() === "team" && selectedTeam()}>{(team) => <LazyBoundary><TeamTab computer={selected()!.computer} team={team().id} /></LazyBoundary>}</Match>
+                  <Match when={detailTab() === "workflow" && selected()}>{(session) => <LazyBoundary loading={<div class="lazy-waiting">{tr("Loading…")}</div>}><WorkflowTab session={session()} /></LazyBoundary>}</Match>
                   <Match when={detailTab() === "newteam" && !selectedTeam() && selected()}><For each={[selectedComputer()]}>{(computer) => <LazyBoundary><NewTeamPage embedded computer={computer} /></LazyBoundary>}</For></Match>
                 </Switch>
               </div>
@@ -471,6 +493,7 @@ export function SessionTabRow() {
           <button class="tab" role="tab" data-tab={id} data-tab-id={id} hidden={!tab()?.show} classList={{ on: detailTab() === id }}
             aria-selected={detailTab() === id} onClick={() => { if (id === "terminal") terminal.opened(); setDetailTab(id); }}>
             <span class="tab-label">{tab()?.label}</span>
+            <Show when={id === "workflow" && workflowTabDot(workflowShow(selected()?.key))}>{(dot) => <span class={`tab-dot ${dot().cls}`} title={dot().title} />}</Show>
             <Show when={id === "team" && teamAnswers(selectedTeam()) > 0}><span class="tab-count" data-tip={tr("Needs your answer")}>?{teamAnswers(selectedTeam())}</span></Show>
           </button>
         );

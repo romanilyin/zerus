@@ -313,8 +313,33 @@ it is not a security boundary between people, and neither is a separate HOME.
 
 ### Operator setup, migration and rollback (multi-person)
 
-Setup is manual and reviewed; no installer provisions accounts or ACLs yet.
-The objects an operator creates, and removes on uninstall, are exactly:
+`install-shared-executor.ps1` (in the executor package) performs this setup
+from an elevated PowerShell and `-Uninstall` removes it again:
+
+```
+pwsh -File install-shared-executor.ps1 -Package hgs-executor-windows-x86_64.zip
+```
+
+It prints the host fingerprint people verify before signing a device request,
+the endpoint, and whether the service started (`error.json` otherwise). It
+creates a non-administrator operator account (default `zerus-operator`) when
+the named one is missing and stores its password in a file only the person
+running setup can read. `scripts/ci/shared-executor-e2e.ps1` installs a
+package, admits two synthetic people and runs one job for each; the fork
+release runs it on every numbered build.
+
+On a Windows 11 host older than the qualified kernel (build 22000 up to
+26100) the service also runs the kernel-dependent qualification cases on
+that host at every start (`appcontainer-host-probe` runs them on demand) and
+enables multi-person mode only when they all pass.
+
+A person's controller (or Zerus executor profile `controller` object) names the
+shared project with `"project": "<name>"` and pins the host fingerprint in
+`peer.fingerprint`; its own device identity publishes the trees, so the operator
+needs no `data_peers` entry for it. Mutations are bound to the current policy
+revision automatically.
+
+The objects setup creates, and removes on uninstall, are exactly:
 
 1. a dedicated non-administrator service account that runs
    `hgs-executor executor-serve-shared <config>` (distinct from the named
@@ -348,6 +373,341 @@ Migration and rollback:
 - Upgrading the binary invalidates the qualification record (it names the
   binary's SHA-256): multi-person mode refuses to start until the new binary
   has its own record.
+
+## Broker pull: outputs for people without Zerus
+
+`hgs-executor broker-*` commands publish build outputs from a build computer and
+let people fetch them with the same desync engine, without Zerus, a model or a
+source checkout on their side. The design is
+`docs/superpowers/specs/2026-11-30-broker-pull-design.md`. Agents that build,
+publish or test through a broker read `AGENT.md` beside this file: the traps
+met in real use and how to avoid them. The tool is generic:
+outputs, parts, projects and labels are local configuration, and nothing names
+a project, studio service or platform.
+
+For each file of a published generation the broker answers the client with
+`same` (the client's file already matches), `delta` (only the chunks the client
+lacks travel; its own file is the seed and is rebuilt in place) or `full` (the
+whole file travels: no local file, a small file, or less reusable data than
+`full_below_reuse`, 0.3 by default). Small files travel in bundles of up to
+64 MiB, so a cook output of many small files does not need a request per file.
+Interrupted whole-file transfers resume. A pull repeats a request that could
+not connect or broke off (a broker restart, a dropped connection) for about two
+minutes of failures in a row, logging each retry; it breaks off and resumes a
+connection that carries nothing for two minutes or slowed to a crawl. A
+partial file continues only for the content it was started for. Every chunk is
+verified by its hash on the broker and on the client, and every file by its
+SHA-256. A pull logs, with UTC times, how much of the generation is new
+against its parent, what will travel for each large file (its delta, or why it
+is downloaded whole) and a progress line every 30 seconds (files and bytes
+done, received of what the files under way need, the rate and the time left);
+while no generation is ready it says whether a publication of the output is
+running and since when.
+
+The broker listens only on configured literal private addresses (RFC 1918,
+100.64.0.0/10, loopback, IPv6 unique-local), so it works over any overlay
+network: Nebula, Firezone, Tailscale or a plain LAN. It never relies on the
+overlay's identity. Transport is TLS 1.3 with pinned certificates on both sides.
+
+### Broker computer
+
+Create an identity (`identity-init`, as above), then a configuration:
+
+```json
+{
+  "state": "D:\\Broker\\state",
+  "identity": "D:\\Broker\\identity",
+  "listen": ["10.0.0.5:7450"],
+  "outputs": [
+    {"name": "game-staged", "path": "D:\\Project\\Saved\\StagedBuilds\\TargetA", "average": 1048576,
+     "parts": [{"name": "chapter-1", "prefixes": ["Content/Chapter1"]}], "exclude": ["Logs"]}
+  ],
+  "retain": 10,
+  "store": "E:\\BrokerStore",
+  "store_limit_gb": 800,
+  "modules": {"ue": {}}
+}
+```
+
+```powershell
+hgs-executor broker-publish D:\Broker\broker.json game-staged commit=abc123
+hgs-executor broker-access D:\Broker\broker.json add alex FINGERPRINT
+hgs-executor broker-connection D:\Broker\broker.json
+hgs-executor broker-serve D:\Broker\broker.json
+```
+
+`broker-publish` indexes the folder into a new generation; files whose object,
+size and last write are unchanged reuse the previous index, so a republish of a
+mostly unchanged 400 GB output reads only what changed.
+
+Each publication compares its files with the same files of the previous
+generation (the newest of the same branch and `average`), as a client holding
+that generation would: the log line `against generation P: ... reused (N%),
+... new data for a client holding it` and the result's `parent`,
+`reused_bytes`, `new_bytes` and `reuse` say how much a client will download,
+and the generation records `parent` and `new_bytes` for clients and the page.
+`stored_new` is something else: how much the chunk store grew, after
+compression and sharing with every output. A large file that kept less than 5%
+of its previous version gets a warning, which says when its bytes look
+encrypted or compressed as a whole (a sampled entropy near 8 bits a byte): a
+small change inside such a file rewrites all of it, so publish what goes into
+it and build it on the receiving side (`after_pull`). A generation reusing
+less than 5% of its parent gets a warning too. `hold_new_gb` and
+`hold_reuse_below` (a percentage) on an output hold a publication that brings
+more new data, or reuses less: its state is `held`, clients keep getting the
+previous generation (the pull says so) and a pull pinned to it is refused,
+until `broker-confirm CONFIG OUTPUT GENERATION`. A held generation never
+pushes the ready ones out of `retain` or the store limit.
+
+An output has a `kind`, which the status faces group by:
+
+- `build`: builds made on this computer (a staged or packaged build);
+- `binaries`: compiled binaries of a project or of its engine, for people who
+  do not compile;
+- `cooked`: cooked content for making a build;
+- `other` (default).
+
+`include` keeps only matching files of the folder, so one output can be "the
+project's binaries" (`["Binaries/**", "Plugins/*/Binaries/**"]`) or "the
+engine's binaries" (`["Engine/Binaries/**", "Engine/Plugins/**/Binaries/**"]`).
+`exclude` takes folders or patterns (`["**/*.pdb"]`). `*` matches within one
+path segment, `**` any number of segments.
+
+Every generation records the sources it was built from: for each, the branch,
+the commit and whether the checkout had local changes, read with git.
+`sources` names them, the primary first, e.g. `[{"name": "project", "repo":
+"D:\\Project"}, {"name": "engine", "repo": "D:\\Engine"}]` for binaries built
+against a source engine; without it the checkout holding the output folder (or
+the output's `repo`) is the one source. A `branch=NAME` (and
+`commit=SHA`) label given to `broker-publish`, or to `broker-ue follow`, names
+the primary source's branch outright, as a CI step that knows its branch does;
+`NAME.branch=` and `NAME.commit=` name another source's. Generations are kept per
+branch of the primary source: `retain` (2 by default) of each, so a build of another branch never
+pushes the main branch's output out, and the store limit keeps every branch's
+newest generation. Clients pick a branch with `"branch"` in their pull
+configuration.
+
+An output's `storage` decides where served bytes come from:
+
+- `store` (default): the published chunks go into the broker's chunk store
+  (`store`, default `STATE\store`, any local drive), compressed and shared
+  by every generation and output, so each publication adds only the chunks
+  that are new. Generations stay fetchable while the next build rewrites the
+  folder, which is what a computer that builds all the time needs. Chunks no
+  retained generation uses are removed after pruning; above `store_limit_gb`
+  the oldest generations go first, and each output keeps its newest one.
+  `store_compress: false` stores chunks uncompressed.
+- `snapshot`: hard links of the published files in the state folder (same
+  volume as the output). Useful only for producers that replace files.
+- `live`: the folder itself, no extra space; any change of a published file
+  retires the generation (status `stale` with a reason) and clients are told to
+  pull after the next publication.
+
+Publishing during a build: a file written less than `settle_seconds` ago (10 by
+default; -1 turns the rule off) or changing while it is read is taken as still
+being written. In a chunk store the previous generation's version of that file
+is carried into the new generation (`carried` in the result) and a new file is
+left for the next publication (`skipped`), so publishing between cook parts
+never serves a torn file. One publication runs at a time per broker; another
+waits for it.
+
+Access: by default `clients.json` in the state folder lists admitted client
+certificate fingerprints (`broker-access add|revoke|list`); changes apply to the
+next request without a restart. A client not on the list may ask once with
+`broker-request PULLCONFIG NAME`: the broker keeps its key, the name it gives,
+its address and when (at most 50 requests, five new keys per address, for 14
+days) and serves it nothing else. Admin clients see the requests on their page
+and admit (choosing the name) or dismiss them; the person who asked sees the
+start of their key, so the admin can ask for it before admitting. With an `"access": {"policy": ..., "operator":
+SID}` section the broker uses the host access contract above instead: any
+device enrolled in the operator's current policy may connect, and reading an
+output needs `artifacts.read` on the output's `project` (every output then
+names one). Policy rollback and replacement are refused across restarts.
+
+Outside jobs report into the same status: `broker-job CONFIG start NAME
+[KEY=VALUE]` prints a job ID, then `update ID KEY=VALUE...` and `finish ID
+succeeded|failed`.
+
+### Module `ue`
+
+With `"modules": {"ue": {}}`:
+
+- `broker-ue CONFIG detect ROOT` lists Unreal projects below ROOT with their
+  engine association, packaging settings and the staged and cooked folders
+  that exist, and suggests outputs. It is input for the setup agent, which
+  chooses names, parts and paths and writes the configuration.
+- `broker-ue CONFIG follow JOB LOG [idle=MINUTES] [publish=OUTPUT]` follows a
+  cook or automation log (UTF-8 or UTF-16) into the job: the automation stage
+  (`COOK`, `STAGE`, `PACKAGE`, ... `COMMAND STARTED`), cooked, remaining and
+  total packages, a percentage and the exit code. When the log reports success
+  and `publish` names an output, the output is published with the job's ID as a
+  label. A log silent for `idle` minutes (60 by default) fails the job.
+
+Zen is optional. Without it the cook writes loose files and the cooked folder is
+an ordinary output. When a project cooks into Zen, an output may name its
+oplog; before each publication the broker refills that output's folder (a
+folder it made, never another one) with `zen oplog mirror --decompress` and then
+publishes it like a loose cook:
+
+```json
+{"name": "game-cooked", "path": "E:\\BrokerZen\\TargetA",
+ "zen": {"exe": "D:\\Engine\\Engine\\Binaries\\Win64\\zen.exe", "project": "PROJECT-ID", "oplog": "OPLOG-ID",
+         "host": "http://127.0.0.1:8558"}}
+```
+
+The broker's chunk store keeps every generation of it either way, so Zen is
+never required to keep or serve cooked data.
+
+In Teams, `ue-build`, `ue-cook` and `ue-stage` of an Unreal project queue
+through the build broker's shared-folder lock, so cooks and stages never race
+agent builds. `ue-cook` takes `platform` and optional `cookdirs` (one part:
+only those folders); `ue-stage` takes `platform` and optional `config`
+(`Development` by default) and stages what was cooked.
+
+### Client computer
+
+Create an identity and send its `identity/public.json` fingerprint to the broker
+operator, who admits it. Receive the broker's connection details (endpoint and
+fingerprint) through a trusted channel. Pull configuration:
+
+```json
+{
+  "identity": "C:\\Pull\\identity",
+  "endpoint": "https://10.0.0.5:7450",
+  "broker_fingerprint": "BROKER-FINGERPRINT",
+  "output": "game-staged",
+  "parts": [],
+  "destination": "D:\\Builds\\game",
+  "state": "D:\\Builds\\.game-pull",
+  "remove_extra": false
+}
+```
+
+```powershell
+hgs-executor broker-status C:\Pull\pull.json text     # once; "watch" redraws every 5 s
+hgs-executor broker-pull C:\Pull\pull.json            # prints same/delta/full counts and bytes
+hgs-executor broker-web C:\Pull\pull.json             # status page on http://127.0.0.1:7451/
+```
+
+`broker-web` is the face for people. It takes a pull configuration or a client
+configuration listing several brokers with one key:
+
+```json
+{"identity": "C:\\BrokerClient\\identity", "state": "C:\\BrokerClient\\state",
+ "brokers": [{"name": "build-pc-1", "endpoint": "https://10.0.0.5:7450", "broker_fingerprint": "BROKER-FINGERPRINT"}]}
+```
+
+It creates the key when missing, listens on this computer's loopback only and
+opens the default browser with a one-time launch address; without that
+address's secret (kept as an HttpOnly cookie) the page serves nothing, so
+another account or program on the computer cannot use the key, and actions
+also need the page's own token and origin. The page lists the brokers with
+their state; for the selected one: builds, binaries and cooked content with
+their branches and sources, test runs, jobs, and "Fetch by hand or from a
+script". A person fetches an output into a folder (with parts, progress and
+stop), browses a build's files and downloads single files, adds or removes
+brokers, and copies a pull configuration. `#broker=NAME&fetch=OUTPUT` (or
+`&browse=OUTPUT`) opens a dialog directly.
+
+In Zerus the same page is the Build brokers tab, shown where `hgs-executor`
+sits beside `hgs`. Zerus starts `broker-web` with this computer's client
+configuration (`%LOCALAPPDATA%\ZerusBrokerClient\brokers.json`, or
+`~/.local/share/zerus-broker-client/brokers.json`, created empty), a free
+loopback port and `parent=PID`, so the page ends with Zerus. It shows the page
+from `/embed?k=SECRET`: the page then sends the launch secret as a header,
+since a framed page gets no cookie, and only the Zerus window may frame it.
+
+Deleting published builds: `broker-access CONFIG add NAME FINGERPRINT admin`
+lets that client delete a build or all builds of a branch from the page (under
+an access policy: the contributor role of the output's project). The broker
+runs the deletion under the publication lock and records it as a job naming
+the client.
+
+Test runs: a job with `kind=test` naming the build it tested (`output`,
+`branch`, `generation`) is finished from a report with `broker-test CONFIG JOB
+REPORT` (JUnit XML, or an automation `index.json`), which prints the finished
+job; `broker-ue follow` also
+counts automation results in a log. The page shows passed, failed and skipped
+counts, the failed tests, and the latest result on the build it tested.
+
+Devices: `"devices": [{"name": "...", "kind": "console|computer|mobile|other",
+"label": "...", "serial": "...", "address": "...", "owner": "...", "note":
+"..."}]` in the broker configuration lists what tests run on. `serial`,
+`address` and `owner` say which physical device it is and whose, since alike
+devices often share a network; the page marks a device without them.
+`"restricted": true` marks a device "ask first": agents use it only with a
+person's permission (a job or reservation names `allowed_by=PERSON`), while a
+person may still reserve it from the page after a warning. An admin lifts or
+restores the mark from the page; that choice is kept apart from reservations.
+`"group"` lists alike devices together (a console family); `"device_groups"` in
+the configuration names groups the page shows even while they are empty. A device is free, busy (holder, purpose, since, expected end, overdue),
+in maintenance or offline. A person reserves one from the page or with
+`broker-device CONFIG reserve NAME holder= purpose= minutes=`; only the holder
+or an admin releases it. A job started with `device=NAME` holds the device
+until it finishes and is refused while someone else holds it, or another job
+of the same holder; its expected end
+is the median of the same job's earlier runs, or `expected_minutes=`. A job
+that holds a device longer than its limit (`limit_minutes=` at start or in an
+update, else the device's `job_limit_minutes`, else 240 minutes, counted from
+the start) is ended as failed with a message saying so, and the device is
+released: a script that died or never reached its cleanup does not keep the
+device from everyone. The running broker checks every minute; a reservation and
+`broker-device list` check first. A device still held by a finished or missing
+job is released the same way. The
+Tests Broker tab shows the devices, the latest result per tested build and
+every run.
+
+`generation` pins a generation instead of the newest ready one; `parts` limits a
+pull to named parts; `remove_extra` (whole outputs only) deletes local files the
+generation does not contain; `full` disables deltas. `seed_from` lists local
+folders holding earlier builds (another output's destination, for example; a
+list also for one folder): a file missing from the destination is built from
+the file with the same relative path there, or else the same name, so only its changed chunks travel; the seeds
+are only read. The state folder must be
+outside the destination; it keeps file digests so an unchanged file is not
+hashed again.
+
+`set` pulls other outputs with this one, for outputs that must match, such as
+code and the data built with it:
+
+```json
+"set": {"label": "build", "outputs": [{"output": "game-data", "destination": "D:\\Builds\\data",
+                                       "parts": [], "remove_extra": false, "seed_from": []}]}
+```
+
+The configuration's own `output`, `destination`, `parts`, `remove_extra` and
+`seed_from` are the set's first output and `outputs` lists the others; or the
+configuration names no output and `outputs` lists them all, the first one
+taking the place of the configuration's own. An output named twice is refused.
+Publish each output of the set with the same `build=VALUE` label. The pull
+takes the newest generation of its own output whose value every other output
+has in a ready generation, so a client never gets code of one build with data
+of another; while the newest value is missing somewhere (not published, or
+held), it pulls the previous complete set and says so in its log and in
+`set_note` (`the newest set build=B2 is incomplete (data ready, code missing);
+pulling build=B1`), and with none it says which output lacks the value.
+`"require_newest": true` in the set fails such a pull instead. A held output
+keeps a set at its previous value until `broker-confirm`, which then says
+whether the set is complete: publish every output of the build anyway, and
+the new set reaches clients whole once it is confirmed.
+Destinations must not overlap. `after_pull` is a command (program and
+arguments) run in the destination once the whole pull, set included,
+succeeded, for example a packager that builds a local package from the pulled
+inputs: `"after_pull": ["D:\\Tools\\pack.cmd", "D:\\Builds\\game.pkg"]`. It gets
+`HGS_PULL_OUTPUT`, `HGS_PULL_GENERATION`, `HGS_PULL_DESTINATION`,
+`HGS_PULL_BRANCH`, `HGS_PULL_COMMIT` and `HGS_PULL_RESULT` (a JSON file with
+the pull's result, the set included), and its output goes to the pull's log.
+It runs again only when a later pull changed something or it failed before;
+`after_pull_minutes` (120 by default) stops it when it runs longer (the command
+itself: one that starts other programs ends them). A failure fails the pull;
+the pulled files stay.
+
+`broker-pull PULLCONFIG status` prints how a running or the last pull of that
+configuration goes, from its state folder: files and bytes done, bytes
+received, what the files under way still need, the rate and an estimate of
+the time left; a pull whose process ended without finishing shows `stopped`.
+A large file's size on disk lags far behind what was written into it, so tell
+a pull's progress by this, by the log's progress lines or by the page.
 
 ## Teams and test broker
 

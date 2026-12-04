@@ -84,7 +84,9 @@
 //!   `reason` (`--end-reason TEXT`, default `other`) and, with
 //!   `--transcript-dir DIR`, a `transcript_path` that holds the session ID line.
 //!   With Claude's hooks, each submitted prompt is then appended to it as a
-//!   `{"type":"user"}` row after UserPromptSubmit, as Claude Code records it.
+//!   `{"type":"user"}` row after UserPromptSubmit, as Claude Code records it;
+//!   each UserPromptSubmit then carries a fresh `prompt_id`, which that row
+//!   repeats as `promptId`.
 //! - Ctrl+U deletes the composer's current line, echoed as a cleared row; on an
 //!   empty line it does nothing, as Claude Code, Codex and Kimi do.
 //! - `--swallow-enter 1` ignores Enter: the composer keeps its text and no
@@ -95,7 +97,8 @@
 //!   with the cursor after the text.
 //!   `--session-id ID` fixes the ID; otherwise agent arguments `--resume ID`,
 //!   `-r ID`, `--session ID`, `resume ID` (resumed) or `--session-id ID` choose
-//!   it, else a random UUID.
+//!   it, else a random UUID. A resumed ID with `--fork-session` becomes a new
+//!   random UUID, as Claude Code forks.
 //! - `--probe-text TEXT`: when the agent arguments are just `--version` or
 //!   `--help`, print TEXT and exit 0 at once, recording nothing: the answer to
 //!   the capability probes hgs runs before a tracked agent starts.
@@ -1672,6 +1675,11 @@ struct Agent {
     /// Record each submitted prompt in the transcript as Claude Code does
     /// (zerus-iitw8): set when the hooks are Claude's and a transcript exists.
     claude_rows: bool,
+    /// Claude Code's hooks: each UserPromptSubmit carries a fresh `prompt_id`,
+    /// which the prompt's transcript user row repeats as `promptId`.
+    claude_hooks: bool,
+    /// The ID of the prompt being submitted, for its UserPromptSubmit hook.
+    prompt_id: Option<String>,
     stop_at: Option<Instant>,
     exit_at: Option<(Instant, i32, String)>,
     exit_now: Option<(i32, String)>,
@@ -1681,6 +1689,68 @@ struct Agent {
     size: Option<(u16, u16)>,
     process_start: Option<String>,
     cwd: Option<String>,
+}
+
+/// One character's cells, as tmux and Claude measure them: width 1 or 2.
+fn cell_width(ch: char) -> Option<usize> {
+    use unicode_width::UnicodeWidthChar;
+    ch.width().filter(|cells| matches!(cells, 1 | 2))
+}
+
+/// Wrap one composer line at `columns` cells, exactly as Claude's settle proof
+/// wraps it: word-boundary first, and a word longer than a row fills each row.
+fn wrap_composer(line: &str, columns: usize) -> Vec<(String, usize)> {
+    let mut rows = vec![(String::new(), 0usize)];
+    for (index, word) in line.split(' ').enumerate() {
+        let length = word
+            .chars()
+            .map(cell_width)
+            .sum::<Option<usize>>()
+            .unwrap_or(word.chars().count());
+        let mut row_length = rows.last().map_or(0, |(_, cells)| *cells);
+        if index != 0 {
+            if row_length >= columns {
+                rows.push((String::new(), 0));
+                row_length = 0;
+            }
+            let row = rows.last_mut().unwrap();
+            row.0.push(' ');
+            row.1 += 1;
+            row_length += 1;
+        }
+        if length > columns {
+            let remaining = columns - row_length;
+            if (length - 1) / columns < 1 + (length.saturating_sub(remaining) - 1) / columns {
+                rows.push((String::new(), 0));
+            }
+            let mut visible = rows.last().map_or(0, |(_, cells)| *cells);
+            let count = word.chars().count();
+            for (n, ch) in word.chars().enumerate() {
+                let cell = cell_width(ch).unwrap_or(1);
+                if visible + cell <= columns {
+                    let row = rows.last_mut().unwrap();
+                    row.0.push(ch);
+                    row.1 += cell;
+                } else {
+                    rows.push((ch.to_string(), cell));
+                    visible = 0;
+                }
+                visible += cell;
+                if visible == columns && n + 1 < count {
+                    rows.push((String::new(), 0));
+                    visible = 0;
+                }
+            }
+            continue;
+        }
+        if row_length + length > columns && row_length > 0 && length > 0 {
+            rows.push((String::new(), 0));
+        }
+        let row = rows.last_mut().unwrap();
+        row.0.push_str(word);
+        row.1 += length;
+    }
+    rows
 }
 
 impl Agent {
@@ -1939,17 +2009,30 @@ impl Agent {
     /// Claude Code's composer frame from the top of the screen: a rule, `❯ `
     /// and the composer's lines, a rule below, the cursor after the text.
     fn frame(&self) {
+        // Claude renders a pasted tab as four spaces, and wraps its composer at
+        // the pane's columns less the prompt gutter and its right margin (the
+        // settle proof's own width). The fixed 40-column frame wraps at 36.
         let rule = "─".repeat(40);
-        let lines: Vec<&str> = self.composer.split('\n').collect();
+        let columns = 36usize;
+        let mut rows: Vec<(String, usize)> = Vec::new();
+        for line in self.composer.split('\n') {
+            for (index, (text, cells)) in wrap_composer(&line.replace('\t', "    "), columns)
+                .into_iter()
+                .enumerate()
+            {
+                let kept = if index == 0 { text.as_str() } else { text.trim_start_matches(' ') };
+                rows.push((kept.to_owned(), cells - (text.len() - kept.len())));
+            }
+        }
         let mut screen = format!("\x1b[H\x1b[J{rule}\r\n");
-        for (n, line) in lines.iter().enumerate() {
+        for (n, (text, _)) in rows.iter().enumerate() {
             screen.push_str(if n == 0 { "❯ " } else { "  " });
-            screen.push_str(line);
+            screen.push_str(text);
             screen.push_str("\r\n");
         }
         screen.push_str(&rule);
-        let column = 3 + lines.last().map_or(0, |line| line.chars().count());
-        screen.push_str(&format!("\x1b[{};{column}H", lines.len() + 1));
+        let column = 3 + rows.last().map_or(0, |(_, cells)| *cells);
+        screen.push_str(&format!("\x1b[{};{column}H", rows.len() + 1));
         out(screen.as_bytes());
     }
 
@@ -1966,6 +2049,9 @@ impl Agent {
         if prompt.is_empty() || !self.started {
             return;
         }
+        // Claude Code gives every prompt its own ID before its hook.
+        let id = self.claude_hooks.then(|| uuid::Uuid::new_v4().to_string());
+        self.prompt_id = id.clone();
         self.hook("submit", Some(&prompt));
         // Claude Code writes the user row after its UserPromptSubmit hook.
         if self.claude_rows {
@@ -1973,7 +2059,11 @@ impl Agent {
                 // Typed, and stamped like Claude's rows: hgs counts only a typed
                 // row stamped after its paste (zerus-iitw8.4).
                 let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let row = json!({"type": "user", "promptSource": "typed", "timestamp": at, "message": {"role": "user", "content": prompt}});
+                let mut row = json!({"type": "user", "promptSource": "typed", "timestamp": at, "message": {"role": "user", "content": prompt}});
+                if let Some(id) = &id {
+                    row["promptId"] = json!(id);
+                    row["uuid"] = json!(uuid::Uuid::new_v4().to_string());
+                }
                 if let Err(error) = fs::OpenOptions::new().append(true).open(path).and_then(|mut file| {
                     std::io::Write::write_all(&mut file, format!("{row}\n").as_bytes())
                 }) {
@@ -2022,7 +2112,17 @@ impl Agent {
         }
         match event {
             "start" => payload["source"] = json!(if self.resumed { "resume" } else { "startup" }),
-            "submit" => payload["prompt"] = json!(prompt.unwrap_or_default()),
+            "submit" => {
+                payload["prompt"] = json!(prompt.unwrap_or_default());
+                if self.claude_hooks {
+                    // A prompt's own ID, or a fresh one for a hook alone.
+                    let id = self
+                        .prompt_id
+                        .take()
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    payload["prompt_id"] = json!(id);
+                }
+            }
             "stop" => payload["stop_hook_active"] = json!(false),
             _ => payload["reason"] = json!(self.config.end_reason),
         }
@@ -2284,6 +2384,16 @@ fn main() {
         (None, (Some(id), resumed)) => (id, resumed),
         (None, (None, _)) => (random_uuid(), false),
     };
+    // Claude Code's --fork-session continues a resumed conversation under a
+    // new ID.
+    let session_id = if resumed
+        && config.session_id.is_none()
+        && config.argv.iter().any(|arg| arg == "--fork-session")
+    {
+        random_uuid()
+    } else {
+        session_id
+    };
     let transcript = config.transcript_dir.as_ref().map(|directory| {
         let path = directory.join(format!("{session_id}.jsonl"));
         let line = format!("{}\n", json!({"session_id": session_id}));
@@ -2304,6 +2414,7 @@ fn main() {
             .then(|| config.name.clone())
     });
     let claude_rows = style.as_deref() == Some("claude") && transcript.is_some();
+    let claude_hooks = style.as_deref() == Some("claude");
     let (hooks, info) = match style {
         Some(agent) => {
             let (hooks, info) = load_hooks(&agent);
@@ -2348,6 +2459,8 @@ fn main() {
         resumed,
         transcript,
         claude_rows,
+        claude_hooks,
+        prompt_id: None,
         stop_at: None,
         exit_at: None,
         exit_now: None,

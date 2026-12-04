@@ -108,6 +108,8 @@ mod inventory {
         ("kimi_session_state", NotACard),
         ("kimi_tasks", NotACard),
         ("launch", NotACard),
+        // Native scheduler provenance on UserPromptSubmit, not a question.
+        ("loop_wakeup", NotACard),
         ("model", NotACard),
         ("native", NotACard),
         ("native_chooser", NotACard),
@@ -120,6 +122,10 @@ mod inventory {
         ("native_terminal", NotACard),
         ("native_usage", NotACard),
         ("native_user_input", NotACard),
+        // Context usage provenance and task notifications are not question cards.
+        ("opencode", NotACard),
+        ("opencode_native_step", NotACard),
+        ("zerus_child_policy", NotACard),
         ("process_tree", NotACard),
         ("provider_hook", NotACard),
         ("read-marks.json", NotACard),

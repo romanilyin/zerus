@@ -10,8 +10,12 @@ credentials.
 
 ## Supported versions
 
-Zerus supports OpenCode **2.0.32** or newer 2.x. Check `opencode --version` on
-the agent computer. Before using a running service, Zerus reads its
+Zerus supports OpenCode **2.0.32** or newer 2.x on Linux, macOS and Windows
+(`npm install -g @opencode/cli`; the older `opencode-ai` 1.x package is not
+OpenCode 2). Check `opencode --version` on the agent computer. On Windows Zerus
+starts the `opencode` that PATH names (its npm or bun shim resolves to the
+program itself, never through cmd.exe), and Terminal runs OpenCode's TUI in the
+console that opened it. Before using a running service, Zerus reads its
 `/openapi.json` and requires every operation it uses. An incompatibility is
 reported as one of:
 
@@ -98,7 +102,48 @@ at most 120 characters, and only providers whose IDs use ASCII letters, digits,
 `_`, `.` and `-` (at most 80 bytes); choose other models on the desktop or with
 `hgs`.
 
+### Model servers
+
+When Zerus starts the shared service (a launch or Start OpenCode), it passes
+every model server of that computer as an OpenCode provider in the start's
+inline configuration (`OPENCODE_CONFIG_CONTENT`); the person's OpenCode files
+are not edited. A server configured in Settings > Model servers becomes the
+provider `hgs-<server>` (the name lowercased, every other character than a
+letter or digit turned into `-`), whichever other agents use it; see
+[Model servers](reference.md#model-servers) for the provider's models, windows
+and key.
+
+Local servers need no configuration. At each service start Zerus asks these
+addresses for `GET /v1/models` and waits at most 0.8 s for each:
+
+| Server | Address | Provider |
+| --- | --- | --- |
+| Ollama | `127.0.0.1:11434` | `hgs-local-ollama` |
+| llama.cpp server | `127.0.0.1:8080` | `hgs-local-llamacpp` |
+| LM Studio | `127.0.0.1:1234` | `hgs-local-lmstudio` |
+| vLLM | `127.0.0.1:8000` | `hgs-local-vllm` |
+
+A server that answers becomes an OpenAI-compatible provider with its models,
+leaving out embedding models. An address that a configured model server
+already uses is not added a second time. A server elsewhere, or on another
+port, is added in Settings > Model servers.
+
+When the person's global OpenCode configuration (`opencode.json`,
+`opencode.jsonc` or `config.json` in OpenCode's configuration folder) names no
+`model`, the first running service of a configured catalog server becomes the
+service's default model. A model the person named always stands.
+
+The service knows only the providers it was started with. Zerus never restarts
+a running service, so a model server added later, or a local server started
+after the service, appears once the service is stopped (`opencode service
+stop`) and Zerus starts it again. A launch on an `hgs-` model that the running
+service does not offer says exactly that.
+
 ### Configure a local model
+
+Zerus's own providers above make this unnecessary for a local server it finds
+or a server configured as a model server. Configure a provider by hand only for
+a server Zerus does not reach that way, or to start OpenCode yourself with it.
 
 Install Ollama and load a model that supports tools on the same computer.
 `ollama list` shows the existing models. The local example in this repository
@@ -142,11 +187,15 @@ exact-resume evidence.
 
 ## Start a conversation
 
-In New session, select the computer, **OpenCode**, its native account and an
-offered model, and an effort where the model has variants. A blank model uses
+In New session, select the computer, the **Harnesses** tile and **OpenCode** in
+the list under the agents (the tile holds the harnesses that run a model of your
+choosing: Hermes Agent and OpenCode, each listed where its account is), its
+native account and an offered model, and an effort where the model has variants. A blank model uses
 the service default. Inspecting the form creates neither a worktree nor a native
 session; only Start session does. Phones use the same form and the same Zerus
-run and native conversation identity.
+run and native conversation identity. The model picker lists the model
+servers' `hgs-` models with the others, and Model servers > New session offers
+OpenCode beside Claude Code and Codex.
 
 From the CLI (`--effort` requires `--model`):
 
@@ -154,8 +203,17 @@ From the CLI (`--effort` requires `--model`):
 hgs opencode /workspace/orbit --new -n local-review --model opencode/glm-5.3-flash-free
 hgs opencode /workspace/orbit --new -n deep-review --model opencode/glm-5.3-flash-free --effort high
 hgs @build-01 opencode /workspace/orbit --new -n local-review --model ollama/qwen3-coder:30b
+hgs opencode /workspace/orbit --new -n gb10-review --model-server gb10 --model coder
+hgs opencode /workspace/orbit --new -n local-qwen --model hgs-local-ollama/qwen3-coder:30b
 hgs inspect opencode/orbit/local-review
 ```
+
+With `--model-server SERVER`, `--model` names one of its models (for a catalog
+server, a service or an API name), and Zerus turns it into `hgs-<server>/<name>`.
+`--model hgs-<server>/<name>` names it directly. When the server's catalog says
+the model is not running, the launch first starts it with the server's up
+command as a detached `hgs run` and says so; OpenCode answers once the model is
+ready.
 
 The project directory remains on the agent computer.
 
@@ -173,6 +231,17 @@ The project directory remains on the agent computer.
 - **Permissions.** Allow once, Always allow or Reject. Reject rejects every
   pending request of that session. Always allow asks for a second confirmation.
 - **Model and effort** can be changed; **rename** changes the session title.
+- **Details** shows the selected model's advertised context window and maximum
+  output separately from cumulative native session usage. The current context
+  estimate comes from the last successful model step, including cache reads,
+  cache writes and reasoning. A model switch or completed compaction leaves
+  that estimate unavailable until another successful step is measured.
+- **Compact context** asks a compatible OpenCode service to summarize older
+  messages in the same conversation. The summary may omit details. This
+  control requires an idle conversation with messages and an empty queue.
+  Zerus retains an unconfirmed request for inspection and does not offer it
+  again. **Clear session** is unavailable. Start a new conversation to begin
+  with empty context.
 - **Forget** removes the Zerus binding and its local history cache; native
   history is kept. The cache keeps at most 64 recently used conversations and
   256 MiB.
@@ -185,7 +254,7 @@ The project directory remains on the agent computer.
   Mobile pane snapshots remain unavailable.
 
 Not available in this version: pause/resume (OpenCode sessions have no separate
-process to pause), attachments, compaction, fork and child sessions
+process to pause), attachments, fork and child sessions
 (a later update).
 
 ### Delivery

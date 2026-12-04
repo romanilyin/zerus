@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
 mod bootstrap;
+pub(super) mod codex_terminal;
 mod kimi_order;
 mod uncertainty;
 pub(in crate::state) use kimi_order::{
@@ -49,6 +50,19 @@ fn stamp(file: &fs::File) -> Option<(u64, u64, u64, std::time::SystemTime)> {
 // A held regular file, bounded header and window. First sends need the start
 // of the transcript, even after the first turn has aged out of its tail.
 fn source(path: &Path, conversation: Option<&str>, from_start: bool) -> Option<Source> {
+    // Codex tool-result rows can exceed 1MiB. They still share the SAME
+    // 16MiB aggregate tail and row count; parse them rather than treating
+    // unrelated tool output as lost exact-user evidence. Kimi is unchanged.
+    let row_bytes = if conversation.is_some() {
+        BYTES as usize
+    } else {
+        1 << 20
+    };
+    source_bounded(path, conversation, from_start, row_bytes)
+}
+
+/// [`source`] with an explicit bound on one row.
+fn source_bounded(path: &Path, conversation: Option<&str>, from_start: bool, row_bytes: usize) -> Option<Source> {
     if !path.is_absolute() {
         return None;
     }
@@ -61,14 +75,7 @@ fn source(path: &Path, conversation: Option<&str>, from_start: bool) -> Option<S
     let before = stamp(&file)?;
     let mut native_header = None;
     if let Some(id) = conversation {
-        let mut header = Vec::new();
-        (&mut file).take(HEADER).read_to_end(&mut header).ok()?;
-        let end = header.iter().position(|byte| *byte == b'\n')?;
-        let row: Value = serde_json::from_slice(&header[..end]).ok()?;
-        if row["type"] != "session_meta" || row["payload"]["id"] != id {
-            return None;
-        }
-        native_header = Some(row);
+        native_header = Some(codex_header(&mut file, id)?);
     }
     let start = if from_start {
         0
@@ -90,14 +97,6 @@ fn source(path: &Path, conversation: Option<&str>, from_start: bool) -> Option<S
         if start > 0 && index == 0 {
             continue;
         }
-        // Codex tool-result rows can exceed 1MiB. They still share the SAME
-        // 16MiB aggregate tail and row count; parse them rather than treating
-        // unrelated tool output as lost exact-user evidence. Kimi is unchanged.
-        let row_bytes = if conversation.is_some() {
-            BYTES as usize
-        } else {
-            1 << 20
-        };
         if !line.ends_with(b"\n") || line.len() > row_bytes || rows.len() == ROWS {
             return None;
         }
@@ -114,6 +113,14 @@ fn source(path: &Path, conversation: Option<&str>, from_start: bool) -> Option<S
         held: file,
         stamp: before,
     })
+}
+
+fn codex_header(file: &mut fs::File, conversation: &str) -> Option<Value> {
+    let mut header = Vec::new();
+    file.take(HEADER).read_to_end(&mut header).ok()?;
+    let end = header.iter().position(|byte| *byte == b'\n')?;
+    let row: Value = serde_json::from_slice(&header[..end]).ok()?;
+    (row["type"] == "session_meta" && row["payload"]["id"] == conversation).then_some(row)
 }
 
 fn kimi(record: &Value) -> Option<Source> {
@@ -157,6 +164,19 @@ fn kimi(record: &Value) -> Option<Source> {
     source(&path, None, false)
 }
 
+// The native wire also contains prompts entered directly in the terminal.
+pub(super) fn kimi_outbox_floor(record: &Value) -> Option<u64> {
+    let wire = kimi(record)?;
+    let latest = wire.rows.iter().rev().find(|row|
+        row["type"] == "turn.prompt" && row["agentId"] == "main"
+            && row["origin"]["kind"] == "user")?;
+    let at = latest["time"].as_f64()? / 1000.0;
+    if !(at > 0.0 && at <= now()) || !wire.current() {
+        return None;
+    }
+    native_turn("kimi", latest)?.as_u64()
+}
+
 fn text<'a>(parts: &'a Value, kind: &str) -> Option<&'a str> {
     let parts = parts.as_array()?;
     let [part] = parts.as_slice() else {
@@ -190,6 +210,20 @@ fn consumed(
     submitted: &str,
     after: Option<u64>,
 ) -> Option<(f64, Option<u64>)> {
+    scan(rows, agent, pending, after, |input, _| input == submitted)
+        .map(|(at, native)| (at, native.and_then(|id| id.as_u64())))
+}
+
+/// The first main user input of `rows` after `pending` that `pick` takes,
+/// given its text and its native identity (Codex's turn, Kimi's turn): its
+/// time and that identity.
+fn scan(
+    rows: &[Value],
+    agent: &str,
+    pending: f64,
+    after: Option<u64>,
+    mut pick: impl FnMut(&str, Option<&Value>) -> bool,
+) -> Option<(f64, Option<Value>)> {
     let mut turn = None;
     for row in rows {
         let (at, input, native_id) = if agent == "codex" {
@@ -216,7 +250,7 @@ fn consumed(
             let Some(at) = timestamp(row) else {
                 continue;
             };
-            let Some((started, _)) = &turn else {
+            let Some((started, id)) = &turn else {
                 continue;
             };
             if *started <= pending || *started > at {
@@ -225,7 +259,7 @@ fn consumed(
             let Some(input) = text(&payload["content"], "input_text") else {
                 continue;
             };
-            (at, input, None)
+            (at, input, Some(id.clone()))
         } else {
             if row["type"] != "turn.prompt"
                 || row["agentId"] != "main"
@@ -242,9 +276,9 @@ fn consumed(
             if after.is_some_and(|floor| id <= floor) {
                 continue;
             }
-            (at / 1000.0, input, Some(id))
+            (at / 1000.0, input, Some(Value::from(id)))
         };
-        if at.is_finite() && at > pending && at <= now() && input == submitted {
+        if at.is_finite() && at > pending && at <= now() && pick(input, native_id.as_ref()) {
             return Some((at, native_id));
         }
     }
@@ -295,6 +329,115 @@ fn stored_receipt(record: &Value) -> Option<Value> {
         return None;
     }
     Some(receipt)
+}
+
+/// The CLI's own receipt of the record's pending request, checked against
+/// the record as the acceptance rule checks it; the person turn binds only
+/// such a receipt (zerus-46l1q).
+pub(in crate::state) fn pending_receipt_of(record: &Value) -> Option<Value> {
+    stored_receipt(record)
+}
+
+/// Join a confirmed terminal submission to the native turn witnessed by
+/// Send while it still held the input lock. This is Activity
+/// provenance only. It does not settle unknown input or change a receipt.
+pub(in crate::state) fn codex_terminal_prompt(
+    record: &Value,
+    event: &Value,
+    previously_seen: &Value,
+) -> Option<String> {
+    let submitted = record["input_pending_at"].as_f64()?;
+    if record["agent"] != "codex"
+        || event["hook_event_name"] != "UserPromptSubmit"
+        || event["session_id"] != record["conversation_id"]
+        || string(record, "conversation_id").is_empty()
+        || !string(event, "agent_id").is_empty()
+        || !string(event, "keep_warm").is_empty()
+        || !previously_seen.as_f64().is_some_and(|at| at < submitted)
+        || !record["input_seen_at"].as_f64().is_some_and(|at| at > submitted)
+    {
+        return None;
+    }
+    let turn = codex_turn(event)?;
+    let receipt = stored_receipt(record)?;
+    (receipt["status"] == "submitted"
+        && receipt["transport"] == "terminal"
+        && receipt["codex_terminal_turn_id"] == turn
+        && receipt.get("origin").is_none()
+        && receipt["conversation_id"] == record["conversation_id"]
+        && hook_text("codex", event) == receipt["submitted_text"].as_str())
+    .then(|| string(&receipt, "request_id").to_owned())
+}
+
+/// Claim the first matching native hook while this exact guarded request
+/// still owns Terminal's input. A queued hook can reuse the current turn's
+/// Claude prompt ID, so that ID alone cannot identify the Activity row.
+pub(in crate::state) fn claim_claude_outbox_hook(
+    record: &mut Value,
+    event: &Value,
+    previously_seen: &Value,
+) -> Option<String> {
+    let request = super::input_typing(record)?;
+    let pending = record["input_pending_at"].as_f64()?;
+    let before = previously_seen.as_f64()?;
+    let after = record["input_seen_at"].as_f64()?;
+    if record["agent"] != "claude"
+        || event["hook_event_name"] != "UserPromptSubmit"
+        || event["session_id"] != record["conversation_id"]
+        || !string(event, "agent_id").is_empty()
+        || !receipt_index::claude_prompt_uuid(string(event, "prompt_id"))
+        || record["claude_outbox_hook_request"] == request
+        || before >= pending
+        || after <= pending
+    {
+        return None;
+    }
+    let receipt = pending_receipt_of(record)?;
+    if receipt["request_id"] != request
+        || receipt["claude_outbox"] != true
+        || receipt["status"] != "in_progress"
+        || receipt["conversation_id"] != record["conversation_id"]
+        || !event["prompt"].as_str().is_some_and(|prompt| {
+            super::settle::same(string(&receipt, "submitted_text"), &journal::pasted_text(prompt))
+        })
+    {
+        return None;
+    }
+    let request = request.to_owned();
+    record["claude_outbox_hook_request"] = json!(request);
+    Some(request)
+}
+
+/// The latest unaccepted Zerus submission, independent of Terminal's queue.
+/// The exact pending request locates its durable guarded-send receipt. A
+/// sender envelope is a declaration inside that receipt's original input.
+pub(in crate::state) fn pending_zerus_submission(record: &Value) -> Option<Value> {
+    if string(record, "input_pending_digest").is_empty()
+        || string(record, "input_pending_text_sha256").is_empty()
+    {
+        return None;
+    }
+    let receipt = pending_receipt_of(record)?;
+    if receipt["status"] != "submitted"
+        || !receipt["delivery"].is_null()
+        || receipt["conversation_id"] != record["conversation_id"]
+        || receipt["first_message"] != false
+        || !receipt["origin"].is_null()
+    {
+        return None;
+    }
+    let at = receipt["submitted_at"].as_f64()?;
+    if !(at > 0.0 && at <= 8.64e12) {
+        return None;
+    }
+    let text = receipt["text"].as_str()?;
+    let (sender, _, _) = crate::session_reference::sender_message(text)?;
+    let files = receipt["attachments"].as_array()?;
+    if files.len() > 8 || attachments::terminal_text(text, files) != receipt["submitted_text"] {
+        return None;
+    }
+    Some(json!({"request_id":receipt["request_id"],"run_id":receipt["run_id"],
+        "conversation_id":receipt["conversation_id"],"submitted_at":at,"sender":sender}))
 }
 
 fn bound_receipt(record: &Value, bootstrap: bool) -> Option<Value> {
@@ -354,7 +497,59 @@ fn first_codex_turn<'a>(record: &Value, source: &'a Source) -> Option<&'a [Value
     if meta["source"] != "cli" || !(launched - 1.0..=pending).contains(&timestamp(meta)?) {
         return None;
     }
-    let mut turns = source.rows.split(|row| {
+    first_turn(&source.rows)
+}
+
+/// A native clear can show its empty prompt before Codex opens the successor
+/// transcript on the first submission. In that interval, a terminal receipt
+/// still names the prior conversation. Only the recorded same-run clear and
+/// the successor's first native turn can confirm that receipt.
+fn cleared_codex_start(record: &Value, receipt: &Value) -> Option<f64> {
+    let clear = &record["session_clear"];
+    let observation = &record["hook_observation"];
+    let start = &observation["events"]["SessionStart"];
+    let pending = record["input_pending_at"].as_f64()?;
+    let at = start["last_at"].as_f64()?;
+    let canonical = zerus_client_core::input_acknowledgment::canonical;
+    (record["agent"] == "codex"
+        && receipt["transport"] == "terminal"
+        && record["conversation_id"] != receipt["conversation_id"]
+        && canonical(string(record, "conversation_id"))
+        && canonical(string(receipt, "conversation_id"))
+        && clear["source"] == "native_hook"
+        && clear["run_id"] == record["run_id"]
+        && clear["conversation_id"] == record["conversation_id"]
+        && clear["previous_conversation_id"] == receipt["conversation_id"]
+        && clear["at"]
+            .as_f64()
+            .is_some_and(|clear_at| clear_at > 0.0 && clear_at <= at)
+        && observation["run_id"] == record["run_id"]
+        && observation["conversation_id"] == record["conversation_id"]
+        && start["count"] == 1
+        && (pending..=pending + PROOF_LIMIT.as_secs_f64()).contains(&at)
+        && at <= now())
+    .then_some(at)
+}
+
+fn cleared_codex_turn(source: &Source, pending: f64, started: f64) -> Option<&[Value]> {
+    let header = source.header.as_ref()?;
+    let meta = &header["payload"];
+    // The payload dates the conversation created by /clear. The enclosing
+    // row dates the transcript that Codex opened when the input arrived.
+    let written = timestamp(header)?;
+    if meta["source"] != "cli"
+        || !meta["forked_from_id"].is_null()
+        || !meta["parent_thread_id"].is_null()
+        || timestamp(meta)? > written
+        || !(pending..=started).contains(&written)
+    {
+        return None;
+    }
+    first_turn(&source.rows)
+}
+
+fn first_turn(rows: &[Value]) -> Option<&[Value]> {
+    let mut turns = rows.split(|row| {
         row["type"] == "event_msg"
             && matches!(
                 string(&row["payload"], "type"),
@@ -365,7 +560,7 @@ fn first_codex_turn<'a>(record: &Value, source: &'a Source) -> Option<&'a [Value
     // the turn identity and ordering.
     let start = turns.next()?.len();
     let body = turns.next()?;
-    Some(&source.rows[start..start + 1 + body.len()])
+    Some(&rows[start..start + 1 + body.len()])
 }
 
 pub(in crate::state) fn allows_pending(record: &Value) -> bool {
@@ -396,6 +591,15 @@ pub(in crate::state) fn allows_hook(record: &Value, event: &Value) -> bool {
         "UserPromptSubmit" | "UserPromptQueued" | "TurnStarted" | "TaskStarted"
     ) {
         return true;
+    }
+    // Kimi may deliver the previous prompt's callback after Terminal accepts
+    // the next paste. Only the ordered native turn can confirm this original.
+    if record["agent"] == "kimi" && input_unconfirmed(record)
+        && record["input_pending_kimi_outbox"].is_string()
+        && record["input_pending_kimi_outbox"] == record["input_pending_request"]
+        && matches!(string(event, "hook_event_name"), "UserPromptSubmit" | "UserPromptQueued")
+    {
+        return false;
     }
     if string(record, "agent") == "kimi"
         && matches!(
@@ -445,6 +649,15 @@ pub(in crate::state) fn allows_hook(record: &Value, event: &Value) -> bool {
 /// The caller holds Root and the selected record. Only acceptance changes;
 /// original delivery/unknown receipts, clearing and person audits stay intact.
 pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
+    reconcile(record, true)
+}
+
+/// Read through the same receipt gates without publishing the evidence.
+pub(super) fn reconcile_observed(record: &mut Value) -> Result<()> {
+    reconcile(record, false)
+}
+
+fn reconcile(record: &mut Value, publish: bool) -> Result<()> {
     let agent = string(record, "agent");
     if !matches!(agent, "codex" | "kimi")
         || !input_unconfirmed(record)
@@ -457,6 +670,23 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
         || send_in_flight(record)
     {
         return Ok(());
+    }
+    // A native queue acknowledgement proves this exact registered input was
+    // accepted into the original thread, including its staged file references.
+    // It does not prove that the model has consumed or answered it.
+    if agent == "codex" {
+        if let Some(queued) = pending_receipt(record).filter(|original|
+            original["codex_outbox"] == true && original["transport"] == "codex_queue"
+                && original["status"] == "submitted" && original["conversation_id"] == record["conversation_id"]
+                && original["digest"] == record["input_pending_digest"])
+        {
+            let seen = now();
+            if seen > queued["submitted_at"].as_f64().unwrap_or(f64::INFINITY) {
+                record["input_seen_at"] = json!(seen);
+                if publish { write(record)?; }
+            }
+            return Ok(());
+        }
     }
     let Some(receipt) = receipt(record) else {
         return Ok(());
@@ -480,11 +710,12 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
         None
     };
     let first = first_codex_receipt(record, &receipt);
+    let cleared_start = cleared_codex_start(record, &receipt);
     let source = if agent == "codex" {
         source(
             Path::new(string(record, "transcript")),
             Some(string(record, "conversation_id")),
-            first,
+            first || cleared_start.is_some(),
         )
     } else {
         kimi(record)
@@ -495,6 +726,7 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
     if agent == "codex"
         && receipt["conversation_id"] != record["conversation_id"]
         && !first
+        && cleared_start.is_none()
         && !(codex_tasks::recovered_pending(record)
             && receipt["conversation_id"] == record["codex_binding_recovery"]["from"])
         && !bootstrap::receipt(record, &receipt)
@@ -511,8 +743,14 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
     {
         return Ok(());
     }
+    let pending = record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY);
     let rows = if first {
         let Some(rows) = first_codex_turn(record, &source) else {
+            return Ok(());
+        };
+        rows
+    } else if let Some(started) = cleared_start {
+        let Some(rows) = cleared_codex_turn(&source, pending, started) else {
             return Ok(());
         };
         rows
@@ -522,13 +760,13 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
     let Some((at, native_id)) = consumed(
         rows,
         agent,
-        record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY),
+        pending,
         string(&receipt, "submitted_text"),
         after,
     ) else {
         return Ok(());
     };
-    if !source.current() {
+    if (cleared_start.is_some() && at > pending + PROOF_LIMIT.as_secs_f64()) || !source.current() {
         return Ok(());
     }
     record["input_seen_at"] = json!(at);
@@ -538,7 +776,7 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
     if receipt["conversation_id"] != record["conversation_id"] {
         record["input_acceptance"]["receipt_conversation_id"] = receipt["conversation_id"].clone();
     }
-    write(record)
+    if publish { write(record) } else { Ok(()) }
 }
 
 /// Positive native completion is only eligibility for the person's unknown
@@ -615,6 +853,11 @@ pub(in crate::state) fn native_idle(record: &Value) -> bool {
         }
     }
     ended && source.current()
+}
+
+/// A Codex hook event's or rollout event's turn ID, as acceptance reads it.
+pub(in crate::state) fn codex_turn(payload: &Value) -> Option<Value> {
+    native_turn("codex", payload)
 }
 
 fn native_turn(agent: &str, payload: &Value) -> Option<Value> {
@@ -708,6 +951,109 @@ mod tests {
             assert_eq!(fs::read_to_string(receipt_path).unwrap(), original);
         });
     }
+
+    #[test]
+    fn codex_send_after_clear_requires_the_successors_exact_first_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::state::with_test_state_root(dir.path(), || {
+            let _guard = lock(None).unwrap();
+            let name = "codex/example/send-after-clear";
+            let run = "private-run";
+            let previous = "10000000-0000-4000-8000-000000000001";
+            let conversation = "10000000-0000-4000-8000-000000000002";
+            let request = uuid::Uuid::new_v4().to_string();
+            let receipt = json!({"request_id":request,"name":name,"run_id":run,
+                "conversation_id":previous,"first_message":false,"submitted_at":10.0,
+                "transport":"terminal","status":"submitted","submitted_text":"Owner input",
+                "digest":"a".repeat(64),"attachments":[]});
+            let receipt_path = dir
+                .path()
+                .join("input_receipts")
+                .join(format!("{request}.json"));
+            let original = receipt.to_string();
+            atomic(&receipt_path, &original).unwrap();
+            let transcript = dir.path().join("native.jsonl");
+            let write_turns = |written: &str, first: &str| {
+                let rows = [
+                    json!({"type":"session_meta","timestamp":written,
+                        "payload":{"id":conversation,"source":"cli","timestamp":"1970-01-01T00:00:04Z"}}),
+                    json!({"type":"event_msg","timestamp":"1970-01-01T00:00:11Z","payload":{"type":"task_started","turn_id":"first"}}),
+                    json!({"type":"response_item","timestamp":"1970-01-01T00:00:12Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":first}]}}),
+                    json!({"type":"event_msg","timestamp":"1970-01-01T00:00:13Z","payload":{"type":"task_started","turn_id":"second"}}),
+                    json!({"type":"response_item","timestamp":"1970-01-01T00:00:14Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Owner input"}]}}),
+                ];
+                fs::write(&transcript, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+            };
+            let mut record = json!({"version":1,"name":name,"agent":"codex","run_id":run,
+                "conversation_id":conversation,"transcript":transcript,"input_pending_at":10.0,
+                "input_pending_request":request,"input_seen_at":0.0,
+                "session_clear":{"source":"native_hook","at":5.0,"run_id":run,
+                    "previous_conversation_id":previous,"conversation_id":conversation},
+                "hook_observation":{"run_id":run,"conversation_id":conversation,
+                    "events":{"SessionStart":{"count":1,"last_at":11.5}}}});
+
+            write_turns("1970-01-01T00:00:10.500Z", "Different input");
+            reconcile_locked(&mut record).unwrap();
+            assert!(
+                input_unconfirmed(&record),
+                "a later identical input is insufficient"
+            );
+            write_turns("1970-01-01T00:00:09Z", "Owner input");
+            reconcile_locked(&mut record).unwrap();
+            assert!(
+                input_unconfirmed(&record),
+                "the successor existed before the send"
+            );
+            write_turns("1970-01-01T00:00:10.500Z", "Owner input");
+            for field in [
+                "previous_conversation_id",
+                "conversation_id",
+                "run_id",
+                "source",
+            ] {
+                let mut unrelated = record.clone();
+                unrelated["session_clear"][field] = json!("unrelated");
+                reconcile_locked(&mut unrelated).unwrap();
+                assert!(input_unconfirmed(&unrelated), "clear mismatch at {field}");
+            }
+
+            reconcile_locked(&mut record).unwrap();
+            assert!(!input_unconfirmed(&record));
+            assert_eq!(record["input_seen_at"], 12.0);
+            let accepted = read(name).unwrap();
+            assert_eq!(accepted["input_acceptance"]["request_id"], request);
+            assert_eq!(
+                accepted["input_acceptance"]["receipt_conversation_id"],
+                previous
+            );
+            assert_eq!(fs::read_to_string(receipt_path).unwrap(), original);
+        });
+    }
+
+    #[test]
+    fn the_scan_yields_each_inputs_own_turn() {
+        let rows = vec![
+            json!({"type":"turn.prompt","agentId":"main","origin":{"kind":"user"},"turnId":5,"time":11_000.0,"input":[{"type":"text","text":"same words"}]}),
+            json!({"type":"turn.prompt","agentId":"main","origin":{"kind":"user"},"turnId":6,"time":12_000.0,"input":[{"type":"text","text":"same words"}]}),
+        ];
+        let pick = |native: Value| {
+            scan(&rows, "kimi", 10.0, None, |input, id| {
+                input == "same words" && id == Some(&native)
+            })
+            .is_some()
+        };
+        assert!(pick(json!(5)));
+        assert!(pick(json!(6)));
+        assert!(
+            !pick(json!(7)),
+            "a turn without its own prompt row is no delivery"
+        );
+        // Only the later turn when the earlier one is not this send's.
+        assert!(scan(&rows[..1], "kimi", 10.0, None, |_, id| id
+            == Some(&json!(6)))
+        .is_none());
+    }
+
     #[test]
     fn native_hook_text_accepts_only_the_complete_native_input() {
         let kimi = json!({"prompt":[{"type":"text","text":"literal"}]});

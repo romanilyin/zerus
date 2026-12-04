@@ -92,6 +92,24 @@ type StructureFn = fn() -> Option<u64>;
 /// Task #13: where a drift line goes; tests count instead of logging.
 type DriftFn = fn(&Value);
 
+/// The configuration a listing uses, with the peers of the machines saved
+/// now: the stream lives as long as the desktop, and a machine added or
+/// disabled meanwhile (`hgs machine set` from a shell, another tool) must
+/// reach `catalog.meta` and the desktop's connections without a restart.
+/// `HGS_PEERS` from the environment still decides alone; an unreadable file
+/// keeps the peers the stream started with.
+fn with_saved_peers(config: &Config) -> Config {
+    let mut config = config.clone();
+    if config.peers_from_environment {
+        return config;
+    }
+    if let Ok(machines) = crate::machines::load(&config.dir) {
+        config.peers = crate::machines::effective_peers(&config.base_peers, &machines, false);
+        config.machines = machines;
+    }
+    config
+}
+
 fn list_local(config: &Config) -> std::result::Result<Value, String> {
     crate::cli::local_listing(config).map_err(|error| error.message)
 }
@@ -1013,7 +1031,7 @@ impl<'a> Watch<'a> {
         self.native_due = None;
         // The structure is taken first: a change during the listing lists again.
         self.structure = (self.structure_of)();
-        let config = self.config.clone();
+        let config = with_saved_peers(self.config);
         let results = self.git_results.clone();
         let lister = self.lister;
         let spawned = std::thread::Builder::new().name("hgs-watch-listing".into()).spawn(move || {
@@ -1798,6 +1816,12 @@ impl<'a> Watch<'a> {
         if let Some(db) = &self.journal {
             self.data_version = source::data_version(db).ok();
             self.journal_max = source::bounds(db).map_or(0, |(_, max)| max);
+            // The initial cursor already includes rows committed before this
+            // open. A catalog published without this reader can have missed
+            // those replies, even if data_version never changes again.
+            if self.listed {
+                self.schedule(Instant::now());
+            }
             // A newly available or reopened journal may already contain a
             // file-changing call missed while it was unavailable. Recheck
             // only the existing Git subscriptions, without replaying history.
@@ -2747,7 +2771,7 @@ impl<'a> Watch<'a> {
             .unwrap_or(&session.name)
             .to_owned();
         let tail = request.tail.map_or(protocol::ACTIVITY_TAIL, |tail| (tail as usize).min(protocol::ACTIVITY_TAIL));
-        let mut sub = Subscription::new(key, name.clone(), session.run_id.filter(|run| !run.is_empty()), source::native(&name), tail);
+        let mut sub = Subscription::new(key, name.clone(), session.run_id.filter(|run| !run.is_empty()), source::replaces_history(&name), tail);
         if let Some(index) = row {
             sub.listed = true;
             sub.row = Some(self.digests[index]);
@@ -3080,6 +3104,26 @@ mod tests {
             tab: false,
             tab_colors: String::new(),
         }
+    }
+
+    /// A machine saved after the stream started (`hgs machine set` from a
+    /// shell) reaches the next listing's peers; a disabled one leaves them;
+    /// HGS_PEERS from the environment still decides alone.
+    #[test]
+    fn a_listing_uses_the_machines_saved_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        assert!(with_saved_peers(&config).peers.is_empty());
+        let machine = |enabled: bool| json!({"machines":{"lab-pc":{"hostname":"10.0.0.7","user":"builder","port":null,"identity_file":"","enabled":enabled}}});
+        std::fs::write(dir.path().join("machines.local.json"), machine(true).to_string()).unwrap();
+        let fresh = with_saved_peers(&config);
+        assert_eq!(fresh.peers, vec!["lab-pc".to_string()]);
+        assert!(fresh.machines.contains_key("lab-pc"));
+        std::fs::write(dir.path().join("machines.local.json"), machine(false).to_string()).unwrap();
+        assert!(with_saved_peers(&config).peers.is_empty());
+        let pinned = Config { peers_from_environment: true, base_peers: vec!["only".into()], peers: vec!["only".into()], ..test_config(dir.path()) };
+        std::fs::write(dir.path().join("machines.local.json"), machine(true).to_string()).unwrap();
+        assert_eq!(with_saved_peers(&pinned).peers, vec!["only".to_string()]);
     }
 
     fn inspected(received: &mpsc::Receiver<Input>) -> InspectDone {

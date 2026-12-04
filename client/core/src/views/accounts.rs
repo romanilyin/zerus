@@ -6,7 +6,6 @@
 //! [`super::schedule`].
 use super::usage::{self, Identity, Usage};
 use super::{flag, items, number, text, FleetEntry};
-use crate::paths::{self, Style};
 use crate::text::Text;
 use crate::ComputerId;
 use serde::Serialize;
@@ -311,23 +310,13 @@ pub fn hosts(fleet: &[FleetEntry]) -> Vec<Host> {
         .collect()
 }
 
-/// The local Windows computer does not run OpenCode (AccountCatalog::launchable).
-/// WhiteWh fork (owner, 2026-11-13): it runs DeepSeek through the host's
-/// named pipe (task #34), so New session offers its DeepSeek account. Its
-/// folder style is the computer's (`paths::of`, MachinePlatform::of): this
-/// computer before it reports a platform is the build's, a peer POSIX.
+/// Every computer runs every agent but Antigravity (AccountCatalog::launchable).
+/// WhiteWh fork: a Windows computer runs DeepSeek through the host's named
+/// pipe (owner, 2026-11-13, task #34) and OpenCode 2's shared service (owner,
+/// 2026-12-04), like a POSIX one.
 pub fn launchable(entry: &FleetEntry, provider: &str) -> bool {
-    launchable_for(entry, provider, paths::build())
-}
-
-/// [`launchable`] with the build platform given, so both are tested anywhere.
-fn launchable_for(entry: &FleetEntry, provider: &str, build: Style) -> bool {
-    let local = entry.computer.is_local();
-    let style = match entry.platform.as_deref() {
-        None | Some("") if local => build,
-        platform => paths::of(platform, local),
-    };
-    style == Style::Posix || provider != "opencode"
+    let _ = entry;
+    provider != "agy"
 }
 
 fn usage_ref(host: &ComputerId, raw: &Value) -> UsageRef {
@@ -353,7 +342,11 @@ pub fn refs(fleet: &[FleetEntry], state: &AccountsState) -> Vec<(UsageRef, bool)
         };
         for raw in items(data, "profiles").iter().take(PROFILES_PER_HOST) {
             let r = usage_ref(&entry.computer, raw);
-            if flag(raw, "installed") && !r.id.is_empty() && launchable(entry, &r.provider) {
+            if r.id != "native-agy"
+                && flag(raw, "installed")
+                && !r.id.is_empty()
+                && launchable(entry, &r.provider)
+            {
                 out.push((r, reachable(entry)));
             }
         }
@@ -369,6 +362,7 @@ pub fn provider_name(provider: &str) -> String {
         "qwen" => "Qwen Code",
         "hermes" => "Hermes Agent",
         "opencode" => "OpenCode",
+        "agy" => "Google Antigravity",
         "dsh" => "DeepSeek",
         "sh" => "Shell",
         other => other,
@@ -894,7 +888,9 @@ pub fn host_profiles(
     let mut out = Vec::new();
     for provider in &providers {
         for raw in &rows {
-            if text(raw, "provider") != *provider || text(raw, "id").is_empty() {
+            if text(raw, "provider") != *provider
+                || matches!(text(raw, "id").as_str(), "" | "native-agy")
+            {
                 continue;
             }
             let mut p = profile(entry, raw, state);
@@ -1177,7 +1173,7 @@ pub fn project(
                 .iter()
                 .all(|field| items(data, field).len() <= PROFILES_PER_HOST);
         for raw in items(data, "profiles").iter().take(PROFILES_PER_HOST) {
-            if launchable(entry, &text(raw, "provider")) {
+            if text(raw, "id") != "native-agy" && launchable(entry, &text(raw, "provider")) {
                 let p = profile(entry, raw, state);
                 evidence.push(p.clone());
                 all.push(p);
@@ -1187,7 +1183,7 @@ pub fn project(
             .iter()
             .take(PROFILES_PER_HOST)
         {
-            if launchable(entry, &text(raw, "provider")) {
+            if text(raw, "id") != "native-agy" && launchable(entry, &text(raw, "provider")) {
                 evidence.push(profile(entry, raw, state));
             }
         }
@@ -2036,16 +2032,16 @@ mod tests {
         // Each comes with its raw row, for the OpenCode fields.
         assert_eq!(profiles[5].1["id"], "native-opencode");
         assert_eq!(profiles[0].0.key, "\u{1f}native-codex");
-        // The local Windows computer does not start OpenCode; a peer does. The
-        // fork starts DeepSeek there (owner, 2026-11-13).
+        // The fork starts DeepSeek (owner, 2026-11-13) and OpenCode (owner,
+        // 2026-12-04) on the local Windows computer too.
         let mut windows = entry("", "live", 0);
         windows.platform = Some("windows".into());
-        assert!(launchable(&windows, "dsh") && !launchable(&windows, "opencode"));
-        assert!(launchable(&windows, "codex"));
+        assert!(launchable(&windows, "dsh") && launchable(&windows, "opencode"));
+        assert!(launchable(&windows, "codex") && !launchable(&windows, "agy"));
         let shown = ids(&host_profiles(&windows, &catalog, &state, &agents));
         assert!(
             shown.contains(&"native-dsh".to_owned())
-                && !shown.contains(&"native-opencode".to_owned())
+                && shown.contains(&"native-opencode".to_owned())
         );
         let mut peer = entry("studio", "live", 0);
         peer.platform = Some("windows".into());
@@ -2061,40 +2057,29 @@ mod tests {
         assert!(host_profiles(&local, &json!({}), &state, &agents).is_empty());
     }
 
-    // AccountCatalog::launchable with NewSessionDialog's folderStyle (108-110)
-    // and MachinePlatform::of (33-39): this computer without a platform takes
-    // the build's; a peer is POSIX.
+    // AccountCatalog::launchable: every computer, whatever its platform, runs
+    // every agent but Antigravity.
     #[test]
-    fn this_computer_without_a_platform_follows_the_build() {
-        let mut bare = entry("", "live", 0);
-        bare.platform = None;
-        assert!(!launchable_for(&bare, "opencode", Style::Windows));
-        for provider in ["dsh", "opencode"] {
-            assert!(launchable_for(&bare, provider, Style::Posix), "{provider}");
+    fn every_computer_runs_every_agent_but_antigravity() {
+        for (name, platform) in [
+            ("", None),
+            ("", Some("windows")),
+            ("", Some("linux")),
+            ("studio", None),
+            ("studio", Some("windows")),
+        ] {
+            let mut computer = entry(name, "live", 0);
+            computer.platform = platform.map(str::to_owned);
+            for provider in [
+                "codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode",
+            ] {
+                assert!(
+                    launchable(&computer, provider),
+                    "{name} {platform:?} {provider}"
+                );
+            }
+            assert!(!launchable(&computer, "agy"), "{name} {platform:?}");
         }
-        assert!(launchable_for(&bare, "dsh", Style::Windows));
-        assert!(launchable_for(&bare, "codex", Style::Windows));
-        let mut linux = entry("", "live", 0);
-        linux.platform = Some("linux".into());
-        assert!(
-            launchable_for(&linux, "dsh", Style::Windows),
-            "a reported platform wins"
-        );
-        let mut windows = entry("", "live", 0);
-        windows.platform = Some("windows".into());
-        assert!(!launchable_for(&windows, "opencode", Style::Posix));
-        let mut peer = entry("studio", "live", 0);
-        peer.platform = None;
-        assert!(
-            launchable_for(&peer, "dsh", Style::Windows),
-            "a peer is POSIX"
-        );
-        peer.platform = Some("windows".into());
-        assert!(launchable_for(&peer, "opencode", Style::Windows));
-        assert_eq!(
-            launchable(&bare, "dsh"),
-            launchable_for(&bare, "dsh", crate::paths::build())
-        );
     }
 
     // NewSessionDialog::m_agents (221-222): a requested agent the list lacks
@@ -2397,6 +2382,70 @@ mod tests {
         assert!(gb10.signed_in, "{gb10:?}");
         assert_eq!(gb10.state, MemberState::Unavailable);
         assert_eq!(gb10.detail.english(), "Account status is unavailable on workstation.");
+    }
+
+    /// Teams Add member and Swap (zerus-efeo3 G16) list this computer's
+    /// accounts of an agent from this projection. The frontend fixture is this
+    /// test's output; set ZERUS_UPDATE_MEMBER_ACCOUNTS_FIXTURE=1 to write it.
+    #[test]
+    fn the_member_accounts_fixture_is_this_projection() {
+        let local = entry("", "live", 0);
+        let row = |id: &str, provider: &str, label: &str| {
+            json!({"id": id, "provider": provider, "label": label, "home": format!("/home/example/{id}"),
+                   "installed": true, "auth_revision": "a1"})
+        };
+        let mut state = AccountsState::default();
+        state.catalogs.insert(
+            ComputerId::local(),
+            CatalogSlot {
+                requested: Some(0),
+                data: Some(json!({"host": "workstation", "revision": "r1", "removed_profiles": [], "profiles": [
+                    row("claude-work", "claude", "Work"),
+                    row("claude-spare", "claude", "Spare"),
+                    row("kimi-work", "kimi", "Kimi work"),
+                    row("codex-work", "codex", "Codex work"),
+                ]})),
+                ..CatalogSlot::default()
+            },
+        );
+        // Each account's own inspection says whether it is signed in.
+        for (id, provider, status) in [
+            ("claude-work", "claude", "ok"),
+            ("claude-spare", "claude", "signed_out"),
+            ("kimi-work", "kimi", "ok"),
+            ("codex-work", "codex", "ok"),
+        ] {
+            let home = format!("/home/example/{id}");
+            let reply = json!({"id": id, "home": home, "provider": provider, "status": status,
+                "identity": {"email": format!("{id}@example.com")}, "windows": [], "balances": []});
+            inspected(&mut state, "", id, &home, "a1", reply);
+        }
+        let view = project(
+            std::slice::from_ref(&local),
+            &state,
+            &mut AccountsDisplay::default(),
+        );
+        let members: Vec<_> = view
+            .accounts
+            .iter()
+            .flat_map(|a| a.members.iter())
+            .collect();
+        let signed = |id: &str| members.iter().find(|m| m.id == id).map(|m| m.signed_in);
+        assert_eq!(
+            (signed("claude-work"), signed("claude-spare")),
+            (Some(true), Some(false))
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/upstream_teams/fixtures/member-accounts.json");
+        let written = serde_json::to_string_pretty(&view).unwrap() + "\n";
+        if std::env::var_os("ZERUS_UPDATE_MEMBER_ACCOUNTS_FIXTURE").is_some() {
+            std::fs::write(&path, &written).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            written,
+            "regenerate with ZERUS_UPDATE_MEMBER_ACCOUNTS_FIXTURE=1"
+        );
     }
 }
 

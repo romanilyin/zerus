@@ -2,10 +2,19 @@
 
 ## Claude Code on an Ollama model (WhiteWh fork)
 
-**Accounts → Add → Ollama** creates a Claude Code account that runs a model Ollama
+`hgs account add --ollama` creates a Claude Code account that runs a model Ollama
 serves on the chosen machine; no Anthropic sign-in is needed. Choose the model
 from Ollama's list (`GET /api/tags` on `http://127.0.0.1:11434`), the address Claude
-Code calls, an optional context window and an optional start command. The CLI is
+Code calls, an optional context window and an optional start command. The desktop
+no longer offers Ollama as an agent of its own (owner, 2026-12-04): such an account
+is a Claude account and New session lists it under Claude. To use a local model in
+the desktop, choose OpenCode: a service Zerus starts finds Ollama, llama.cpp
+server, LM Studio and vLLM at their usual local addresses and offers their
+models as `hgs-local-*` providers, and a server elsewhere is added in Settings >
+Model servers ([OpenCode](opencode.md#model-servers)). A model server is one
+machine or gateway; Claude Code, Codex and OpenCode each use it, and a
+model-catalog/2 row serves all three (Model servers in `docs/reference.md`).
+The CLI is
 
 ```sh
 hgs account ollama-models [--endpoint http://127.0.0.1:11434]
