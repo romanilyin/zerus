@@ -94,6 +94,7 @@ pub struct EntryView {
     pub conversation_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<f64>,
+    pub text: String,
     pub preview: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentInfo>,
@@ -117,12 +118,29 @@ pub struct SkipWaiting {
     pub queue: Vec<(String, State)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearedWaiting {
+    pub handle: u64,
+    pub key: String,
+    pub request_id: String,
+    pub selection_epoch: u64,
+    pub route_revision: u64,
+    pub queue_revision: u64,
+    pub editor_revision: u64,
+    pub clear: zerus_client_core::desktop::verified_send::Clear,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WaitingRemovalIntent {
     SkipUnknown {
         binding: SkipWaiting,
         #[serde(default)]
+        restore: bool,
+    },
+    Cleared {
+        binding: ClearedWaiting,
         restore: bool,
     },
 }
@@ -135,6 +153,7 @@ pub struct TerminalReceiptView {
     pub run_id: String,
     pub conversation_id: String,
     pub queued_at: Option<f64>,
+    pub text: String,
     pub preview: String,
     pub attachments: Vec<AttachmentInfo>,
     pub delivery_in_composer: bool,
@@ -148,6 +167,7 @@ impl TerminalReceiptView {
             conversation_id: entry.target.conversation_id.clone(),
             queued_at: entry.queued_at.or(Some(submitted_at)),
             delivery_in_composer: entry.delivery_in_composer,
+            text: entry.text.trim().into(),
             preview: preview(entry),
             attachments: entry.attachments.iter().map(Attachment::info).collect(),
         }
@@ -177,6 +197,7 @@ pub(super) fn view(
             conversation_id: entry.target.conversation_id.clone(),
             queued_at: entry.queued_at,
             delivery_in_composer: entry.delivery_in_composer,
+            text: entry.text.trim().into(),
             preview: preview(entry),
             attachments: entry.attachments.iter().map(Attachment::info).collect(),
             state: entry.state,
@@ -321,6 +342,30 @@ fn terminal_native_route(agent: &str, details: &Value) -> bool {
     terminal_native_supported(agent, details) && (agent != "kimi" || details["activity"] == "busy")
 }
 
+/// The first pause between late transcript checks of one unknown Claude head,
+/// doubled after each answer up to [`LATE_CONFIRM_LONGEST`] (as `late.rs`).
+const LATE_CONFIRM_FIRST: f64 = 15.0;
+const LATE_CONFIRM_LONGEST: f64 = 120.0;
+/// A request not checked for this long leaves the schedule.
+const LATE_CONFIRM_FORGET: f64 = 3600.0;
+
+/// Each unknown head's next late check and its current pause, by request.
+fn late_confirms() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (f64, f64)>> {
+    static DUE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (f64, f64)>>> =
+        std::sync::OnceLock::new();
+    DUE.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn late_confirm_answer(request_id: &str, now: f64, recorded: bool) {
+    let mut due = late_confirms();
+    if recorded {
+        due.remove(request_id);
+        return;
+    }
+    let delay = due.get(request_id).map_or(LATE_CONFIRM_FIRST, |(_, delay)| (delay * 2.0).min(LATE_CONFIRM_LONGEST));
+    due.insert(request_id.to_owned(), (now + delay, delay));
+}
+
 fn receipt_action(entry: &Entry) -> Action {
     Action::SendWhenIdle { text: entry.text.clone(), attachments: entry.attachments.clone() }
 }
@@ -411,6 +456,14 @@ impl Composers {
     }
 
     pub(super) fn manual_send(&self, hub: &Hub, ctx: &Context, c: &Composer) -> ManualSend {
+        if self.cleared_waiting(hub).is_some() {
+            return ManualSend::Blocked(zerus_client_core::source!(
+                "Restore the queued message as a draft or remove it before sending."
+            ).into());
+        }
+        if ctx.verified_fresh_send() && c.outbox.is_empty() {
+            return ManualSend::Direct;
+        }
         // Recovery asks for consent before offering input. Retained Activity
         // from the stopped run can still describe an earlier native queue.
         if Self::can_offer_start(hub, ctx) || ctx.session.subagent.is_some() || ctx.session.archived() {
@@ -787,10 +840,41 @@ impl Composers {
     }
 
     fn check_outbox_receipt(&self, entry: &Entry) -> Option<serde_json::Value> {
-        self.outbox_row(entry)?;
+        let row = self.outbox_row(entry)?;
         let status = self.0.outbox_status.get()?;
         // Each guarded provider route freezes the same stdin. This only reads the original receipt.
-        status(&entry.target, &receipt_action(entry), &entry.request_id)
+        let receipt = status(&entry.target, &receipt_action(entry), &entry.request_id);
+        if receipt.is_some() || !self.late_confirm_due(entry, &row) {
+            return receipt;
+        }
+        // WhiteWh fork: a Claude head left unknown because Claude recorded it
+        // after hgs's settle window (a slow prompt hook under load holds the
+        // queue entry back) is confirmed from the transcript, as an uncertain
+        // draft is (`late.rs`): `hgs send NAME --confirm REQUEST`, which types
+        // and sends nothing. A submitted receipt is then read as above.
+        let confirmed = (self.0.deps.dispatch)(entry.target.clone(), Action::ConfirmSend, entry.request_id.clone());
+        let recorded = matches!(confirmed, Ok(Outcome::Done { .. }));
+        late_confirm_answer(&entry.request_id, self.now(), recorded);
+        recorded.then(|| status(&entry.target, &receipt_action(entry), &entry.request_id)).flatten()
+    }
+
+    /// Whether this unknown Claude head's late transcript check is due: only
+    /// on this computer, where no desktop service holds sends, at a growing
+    /// pause per request (the scheduler itself probes every few seconds).
+    fn late_confirm_due(&self, entry: &Entry, row: &ViewRow) -> bool {
+        if entry.state != State::Unknown
+            || row.agent != "claude"
+            || !entry.target.computer.is_empty()
+            || entry.target.run_id.is_empty()
+            || entry.target.conversation_id.is_empty()
+            || self.deferred().is_some()
+        {
+            return false;
+        }
+        let now = self.now();
+        let mut due = late_confirms();
+        due.retain(|_, (next, _)| *next + LATE_CONFIRM_FORGET > now);
+        due.get(&entry.request_id).is_none_or(|(next, _)| now >= *next)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -943,7 +1027,8 @@ impl Composers {
             && matches!(phase, Some("idle" | "working" | "tool" | "compacting"))
             && matches!(details["phase"].as_str(), Some("idle" | "working" | "tool" | "compacting"))
             && matches!(details["activity"].as_str(), Some("idle" | "busy"));
-        (idle || interrupted || codex_queue || working)
+        details["codex_clear_send_pending"] != true
+            && (idle || interrupted || codex_queue || working)
             && self.eligible_details(row, target, details)
             && (dsh_agent(&row.agent) || super::send::previous_message_pending(
                 row,
@@ -1258,6 +1343,28 @@ pub async fn composer_remove_waiting(
 }
 
 impl Composers {
+    pub(super) fn cleared_waiting(&self, hub: &Hub) -> Option<ClearedWaiting> {
+        let ctx = self.context(hub)?;
+        let c = hub.composers.get(&ctx.key)?;
+        let head = c.outbox.first()?;
+        let clear = ctx.clear_proof()?;
+        if hub.closed || !c.loaded || c.busy() || c.unsaved() || c.outbox_damaged
+            || c.storage_error.is_some() || c.renaming || c.uncertain || c.checkpoint.is_some()
+            || !ctx.online || ctx.awaiting_outbox_details || ctx.session.archived() || ctx.session.subagent.is_some()
+            || head.state != State::Waiting || head.draft_key != ctx.key || head.catalog_key != ctx.session.key
+            || head.draft_key.split_once("\nid:") != Some((ctx.session.computer.as_str(), clear.session_id.as_str()))
+            || head.target.computer != ctx.session.computer || head.target.name != clear.name
+            || head.target.run_id != clear.run_id || head.target.conversation_id != clear.predecessor
+        {
+            return None;
+        }
+        Some(ClearedWaiting {
+            handle: c.handle, key: ctx.key, request_id: head.request_id.clone(),
+            selection_epoch: hub.selection_epoch, route_revision: hub.outbox_route_revision,
+            queue_revision: c.outbox_revision, editor_revision: c.saves, clear,
+        })
+    }
+
     pub(super) fn skip_waiting_binding(&self, hub: &Hub) -> Option<SkipWaiting> {
         let key = hub.open_key.as_ref()?;
         let c = hub.composers.get(key)?;
@@ -1300,6 +1407,7 @@ impl Composers {
         done: oneshot::Sender<Result<super::ComposerView, String>>,
     ) {
         let mut hub = self.lock();
+        let mut clear_head = None;
         let restore = match intent {
             Some(WaitingRemovalIntent::SkipUnknown { binding, restore }) => {
                 // Check while holding the same lock that enters the durable removal.
@@ -1338,7 +1446,23 @@ impl Composers {
                 }
                 restore
             }
-            None => false,
+            Some(WaitingRemovalIntent::Cleared { binding, restore }) => {
+                if handle != binding.handle || request_id != binding.request_id
+                    || self.cleared_waiting(&hub).as_ref() != Some(&binding)
+                {
+                    let _ = done.send(Err(BUSY.into()));
+                    return;
+                }
+                clear_head = hub.composers.get(&binding.key).and_then(|c| c.outbox.first()).cloned();
+                restore
+            }
+            None => {
+                if self.cleared_waiting(&hub).is_some_and(|binding| binding.request_id == request_id) {
+                    let _ = done.send(Err(BUSY.into()));
+                    return;
+                }
+                false
+            }
         };
         let key = hub.open_key.clone();
         let Some(c) = Self::editable(&mut hub, handle)
@@ -1412,7 +1536,9 @@ impl Composers {
             me.outbox_changed();
             let _ = done.send(reply);
         };
-        if let Some(stored) = writing {
+        if let Some(head) = clear_head {
+            self.0.store.resolve_cleared_waiting(&key, head, remaining, writing, callback);
+        } else if let Some(stored) = writing {
             self.0.store.restore_outbox(&key, stored, callback);
         } else {
             self.0.store.save_outbox(&key, remaining, callback);

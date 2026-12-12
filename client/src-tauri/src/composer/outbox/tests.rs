@@ -12,6 +12,79 @@ fn target_session(agent: &str) -> SessionRef {
     }
 }
 
+#[test]
+fn verified_clear_retires_waiting_head_and_keeps_same_editor_for_the_successor() {
+    for restore in [true, false] {
+        let root = dir("cleared-waiting");
+        let store = drafts(&root);
+        let (c, fake) = send_hub_on(&store);
+        let original = SessionRef {
+            computer: String::new(),
+            session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            ..target_session("codex")
+        };
+        lock(&fake.row).session_id.clone_from(&original.session_id);
+        let editor = present(&c, &fake, &original, "codex");
+        let queued = enqueue(&c, "Original waiting message");
+        let request_id = &queued.waiting_in_zerus[0].request_id;
+        let successor = SessionRef { conversation_id: "conv-after-clear".into(), ..original.clone() };
+        {
+            let mut row = lock(&fake.row);
+            row.conversation_id = Some(successor.conversation_id.clone());
+            row.phase = Some("idle".into());
+        }
+        c.open(Some(successor.clone()));
+        let mut detail = details(&successor, "codex", false, Some(false));
+        detail["conversation_id"] = json!(successor.conversation_id);
+        detail["codex_clear_send"] = json!({
+            "id": "22222222-2222-4222-8222-222222222222", "name": original.name,
+            "session_id": original.session_id, "run_id": original.run_id,
+            "predecessor": original.conversation_id, "reset": true, "successor": successor.conversation_id,
+        });
+        let mut observed = state(detail.clone());
+        observed.activity[0].computer = zerus_client_core::ComputerId::local();
+        c.observe(&observed);
+        settle_next(&c, &fake, &store, detail.clone());
+        settle_next(&c, &fake, &store, detail);
+
+        assert_eq!(c.current().unwrap().handle, editor.handle);
+        let view = c.current().unwrap();
+        c.edit(view.handle, view.rev + 1, view.text_epoch, "New editor text".into(), 15, 15);
+        store.flush();
+        let view = c.current().unwrap();
+        let binding = view.cleared_waiting.expect("verified waiting predecessor");
+        let (tx, rx) = oneshot::channel();
+        c.remove_waiting_intent(
+            view.handle, request_id, Some(WaitingRemovalIntent::Cleared { binding, restore }), tx,
+        );
+        let resolved = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(resolved.handle, editor.handle);
+        assert!(resolved.waiting_in_zerus.is_empty());
+        assert!(resolved.ordinary_send_block.is_none());
+        assert_eq!(
+            resolved.text,
+            if restore { "New editor text\n\nOriginal waiting message" } else { "New editor text" }
+        );
+        assert!(lock(&fake.calls).is_empty(), "Restore and Remove send nothing");
+        let target = successor.clone();
+        *lock(&fake.outcome) = Box::new(move |_, id| Outcome::Done {
+            receipt: json!({"status":"submitted","request_id":id, "name":target.name,
+                "run_id":target.run_id, "conversation_id":target.conversation_id,"transport":"terminal"}),
+            cleanup: None,
+        });
+        let reply = c.send_message(
+            resolved.handle, resolved.rev + 1, resolved.text_epoch, resolved.text, 15, 15,
+        );
+        assert!(matches!(reply, SendReply::Accepted { waiting: false, .. }));
+        let _ = until(&c, |view| view.waiting_in_zerus.is_empty());
+        let calls = lock(&fake.calls);
+        let sent: Vec<_> = calls.iter().filter(|(_, action, _)| matches!(action, Action::SendWhenIdle { .. })).collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.conversation_id, successor.conversation_id);
+        assert_ne!(sent[0].2, *request_id);
+    }
+}
+
 fn details(target: &SessionRef, agent: &str, is_busy: bool, pending: Option<bool>) -> Value {
     let mut value = ready();
     value["name"] = json!(target.name);
@@ -147,6 +220,41 @@ fn enqueue(c: &Composers, text: &str) -> ComposerView {
         panic!("expected a draft accepted into the local queue");
     };
     *view
+}
+
+#[test]
+fn queued_views_carry_complete_russian_and_english_text_beside_the_preview() {
+    for (length, prefix, fill) in [
+        (600, "English ", "x"),
+        (6000, "English ", "x"),
+        (600, "Русский ", "я"),
+        (6000, "Русский ", "я"),
+    ] {
+        let text = format!("{prefix}{}", fill.repeat(length - prefix.chars().count()));
+        let entry = Entry {
+            request_id: "78456006-9c7c-4ee9-bab7-893489a3a29a".into(),
+            queued_at: None,
+            delivery_in_composer: false,
+            target: Target {
+                computer: String::new(),
+                name: "codex/example".into(),
+                run_id: "run".into(),
+                conversation_id: "conversation".into(),
+            },
+            catalog_key: "catalog".into(),
+            draft_key: "draft".into(),
+            text: format!(" \n{text}\n "),
+            attachments: Vec::new(),
+            state: State::Waiting,
+        };
+        let expected_preview = format!("{}…", text.chars().take(240).collect::<String>());
+        let rows = view(std::slice::from_ref(&entry), "draft", None);
+        assert_eq!(rows[0].text, text);
+        assert_eq!(rows[0].preview, expected_preview);
+        let receipt = TerminalReceiptView::from_original(&entry, 100.0);
+        assert_eq!(receipt.text, text);
+        assert_eq!(receipt.preview, expected_preview);
+    }
 }
 
 fn settle_next(
@@ -1956,6 +2064,74 @@ fn claude_fifo_waits_for_native_queue_and_reconciles_one_lost_acknowledgement() 
     assert_eq!(waiting.local[0].id, first);
     assert_eq!(waiting.local[0].message_id.as_deref(), Some(prompt));
     assert_eq!(lock(&fake.calls).len(), 1);
+}
+
+#[test]
+fn an_unknown_claude_head_is_confirmed_late_from_the_transcript_and_the_queue_moves_on() {
+    // A slow prompt hook under load held Claude's queue entry back past the
+    // settle window: the head stays unknown until the transcript records it.
+    let root = dir("claude-outbox-late-confirm");
+    let store = drafts(&root);
+    let (composers, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    // Only this computer's sessions are checked late.
+    let session = SessionRef { computer: String::new(), ..target_session("claude") };
+    present(&composers, &fake, &session, "claude");
+    let first = enqueue(&composers, "first").waiting_in_zerus[0].request_id.clone();
+    let second = enqueue(&composers, "second").waiting_in_zerus[1].request_id.clone();
+    let idle = details(&session, "claude", false, Some(false));
+    lock(&fake.row).phase = Some("idle".into());
+    *lock(&fake.outcome) = Box::new(|_, _| Outcome::Uncertain { detail: "Claude recorded no submission of this message".into() });
+    settle_next(&composers, &fake, &store, idle.clone());
+    until(&composers, |view| view.waiting_in_zerus[0].state == State::Unknown);
+
+    let confirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read = confirmed.clone();
+    let original = first.clone();
+    composers.set_outbox_status(std::sync::Arc::new(move |target, action, request| {
+        if !read.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let query = zerus_client_core::actions::outbox_status(target, action, request).unwrap();
+        assert_eq!(request, original);
+        let input: Value = serde_json::from_slice(query.stdin.as_deref().unwrap()).unwrap();
+        let receipt = json!({"schema":1,"status":"submitted","proof":"native_claude_receipt",
+            "claude_outbox":true,"transport":"terminal","native":"queue","native_input":null,
+            "request_id":request,"name":target.name,"run_id":target.run_id,
+            "conversation_id":target.conversation_id,"input_sha256":input["input_sha256"]});
+        zerus_client_core::actions::outbox_receipt(target, &query, zerus_client_core::Exit::Code {
+            code:0, stdout:serde_json::to_vec(&receipt).unwrap(), stderr:String::new(),
+        })
+    }));
+    // Nothing recorded yet: the late check answers no, and waits its pause.
+    *lock(&fake.outcome) = Box::new(|_, _| Outcome::Failed { detail: "delivery uncertain".into() });
+    lock(&fake.calls).clear();
+    settle_next(&composers, &fake, &store, idle.clone());
+    let checks = || lock(&fake.calls).iter().filter(|call| call.1 == Action::ConfirmSend).count();
+    until(&composers, |_| checks() == 1);
+    settle_next(&composers, &fake, &store, idle.clone());
+    assert_eq!(checks(), 1, "the next late check waits for its pause");
+    assert_eq!(composers.current().unwrap().waiting_in_zerus[0].request_id, first);
+
+    // Claude recorded it: the late check confirms the original, which then
+    // reads as submitted, and the next message is offered.
+    let flag = confirmed.clone();
+    let name = session.name.clone();
+    *lock(&fake.outcome) = Box::new(move |action, request| {
+        if *action == Action::ConfirmSend {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Outcome::Done {
+            receipt: json!({"status":"submitted","request_id":request,"name":name,"run_id":"run-1",
+                "conversation_id":"conv-1","transport":"terminal","native":"queue"}),
+            cleanup: None,
+        }
+    });
+    *lock(&fake.now) += super::LATE_CONFIRM_FIRST;
+    settle_next(&composers, &fake, &store, idle.clone());
+    let waiting = until(&composers, |view| view.waiting_in_zerus.first().is_none_or(|m| m.request_id != first));
+    assert!(waiting.waiting_in_zerus.iter().all(|m| m.request_id != first));
+    assert!(lock(&fake.calls).iter().any(|call| call.1 == Action::ConfirmSend && call.2 == first));
+    let _ = second;
 }
 
 #[test]

@@ -509,6 +509,26 @@ pub(crate) struct SessionRef {
     pub conversation_id: String,
 }
 
+/// A confirmed refusal delays another attempt to the same lead.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct StarvedRetry {
+    pub recipient: SessionRef,
+    pub at: f64,
+}
+
+/// One original notification whose outcome must be settled before another send.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct StarvedDelivery {
+    pub recipient: SessionRef,
+    pub request_id: String,
+    pub members: Vec<(String, Option<f64>)>,
+    pub attempted_at: f64,
+    pub check_at: f64,
+    pub first_refusal: bool,
+    /// An exact original delivery query. Older peers may not expose its binding.
+    pub receipt: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MemberState {
@@ -3326,6 +3346,13 @@ pub(crate) struct Team {
     /// digest; at most one an hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starved_digest_at: Option<f64>,
+    // Boxed: a Team is held by value in many frames, and the debug `hgs
+    // team` dispatch must fit the main thread's stack
+    // (team_reads_and_changes_fit_the_main_threads_stack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starved_retry: Option<Box<StarvedRetry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starved_delivery: Option<Box<StarvedDelivery>>,
     /// Task #464 (owner, 2026-11-09): the accepted tasks the landing merger was
     /// already woken for, newest last (bounded): a new accept wakes it again,
     /// an old one never does.
